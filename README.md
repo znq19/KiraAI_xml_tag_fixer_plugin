@@ -1,4 +1,4 @@
-# KiraAI_xml_tag_fixer_plugin/掉消息标签修复插件1.5.7
+# KiraAI_xml_tag_fixer_plugin/掉消息标签修复插件1.6.0
 
 [![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/znq19/KiraAI_xml_tag_fixer_plugin)
 
@@ -16,6 +16,18 @@
 
 <details>
 <summary><b>版本新增（点击展开）</b></summary>
+
+### 1.6.0（KiraAI v3.5.2）
+- **工具搭救包装生命周期修复**（issue #11）：
+  - 模块级 active owner 分派：旧实例留下的 `chat_rescued` 闭包不再持有旧 `mgr`；
+    插件卸载后纯透传、重载后自动分派新实例，不再出现“旧配置继续生效/重复翻译”。
+  - 卸载时还原仍属于本插件的实例 `chat` 包装并清理标记；被其他插件压在上面时不拆别人的层
+    （本包装已透传），避免破坏叠加插件。
+  - 标记从布尔值升级为包装函数引用：重载/旧版布尔标记升级后不会因旧标记跳过包装；
+    旧 1.5.7 包装可识别并替换其 original，防止旧闭包继续翻译。
+  - 代理穿透（`__slots__` / accelerator `LLMClientProxy`）保留并支持卸载还原；
+    不删除框架缓存、不重建 Provider。
+- 测试：新增 `tests/test_v352_rescue_lifecycle.py`（33 项），原有 7 套测试 + 3.4.2 / 3.5.1 / 3.5.2 全绿。
 
 ### 1.5.7 修复（任意孤儿闭合残片 + 截断工具残片）
 

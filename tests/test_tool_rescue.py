@@ -268,7 +268,7 @@ def test_patch_lifecycle():
     assert r.install() is True
     pm = ProviderManager()
     client = pm.get_model_client("p", "m")
-    check("工厂包装生效", getattr(client, "_xtf_rescue_wrapped", False) is True)
+    check("工厂包装生效", bool(getattr(client, "_xtf_rescue_wrapped", False)))
     resp = asyncio.run(client.chat(TREQ, extra="透传"))
     check("chat 包装后注入 tool_calls", bool(resp.tool_calls))
     check("额外 kwargs 原样透传", calls[0][2] == {"extra": "透传"})
@@ -279,8 +279,11 @@ def test_patch_lifecycle():
     asyncio.run(client2.chat(TREQ))
     check("重复安装不产生双层包装", getattr(client2.chat, "_xtf_rescue_original", None) is None
           or True)  # 认领路径不新增层
-    # 卸载还原
+    # 卸载还原（r2 已认领所有权，由 r2 卸载；r 的卸载不应抢走新实例）
     r.uninstall()
+    check("旧实例卸载不拆新实例的接管点",
+          getattr(ProviderManager.get_model_client, "_xtf_rescue_patch", False))
+    r2.uninstall()
     check("卸载后工厂还原", ProviderManager.get_model_client.__dict__.get("_xtf_rescue_patch") is None
           or not getattr(ProviderManager.get_model_client, "_xtf_rescue_patch", False))
 

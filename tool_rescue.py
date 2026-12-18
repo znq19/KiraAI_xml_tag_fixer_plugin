@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
+import weakref
 from typing import Any, Optional
 
 from core.plugin import logger
@@ -141,19 +142,86 @@ def _unescape(s: str) -> str:
              .replace("&quot;", '"').replace("&apos;", "'").replace("&amp;", "&"))
 
 
+#: 当前生效的 ToolRescue 实例（模块级转发点）。
+#: 旧实例留下的包装闭包不再持有旧 mgr：每次调用都从这里取当前实例，
+#: 卸载后为 None（纯透传），热重载后自动分派到新实例。
+_ACTIVE_RESCUE = None
+
+
+def _callable_contains(fn: Any, target: Any, depth: int = 0, seen: set[int] | None = None) -> bool:
+    """Return True when target appears in fn's wrapper/closure chain."""
+    if fn is None or target is None or depth > 6:
+        return False
+    if fn is target or getattr(fn, "__func__", None) is target:
+        return True
+    if seen is None:
+        seen = set()
+    if id(fn) in seen:
+        return False
+    seen.add(id(fn))
+    for attr in ("__wrapped__", "_xtf_rescue_original", "_kira_bridge_orig",
+                 "_kira_accel_original"):
+        inner = getattr(fn, attr, None)
+        if inner is not None and inner is not fn and _callable_contains(inner, target, depth + 1, seen):
+            return True
+    for cell in getattr(fn, "__closure__", None) or ():
+        try:
+            value = cell.cell_contents
+        except Exception:
+            continue
+        if callable(value) and _callable_contains(value, target, depth + 1, seen):
+            return True
+    return False
+
+
+def _legacy_chat_original(fn: Any):
+    """Extract the wrapped original from a 1.5.7-style chat_rescued closure.
+
+    Old versions stored a boolean marker and closed over (original, mgr). When
+    upgrading in-process we replace that wrapper with a new one around the same
+    original so the old plugin instance can no longer act on responses.
+    """
+    code = getattr(fn, "__code__", None)
+    closure = getattr(fn, "__closure__", None)
+    if code is None or not closure:
+        return None
+    try:
+        mapping = dict(zip(code.co_freevars, [c.cell_contents for c in closure]))
+    except Exception:
+        return None
+    original = mapping.get("original")
+    if callable(original) and "mgr" in mapping:
+        return original
+    return None
+
+
+def _unwrap_client_chain(client: Any) -> Any:
+    cur = client
+    for _ in range(4):
+        inner = getattr(cur, "_wrapped", None)
+        if inner is None or inner is cur:
+            break
+        cur = inner
+    return cur
+
+
 class ToolRescue:
     """工具调用搭救引擎（挂到 ProviderManager.get_model_client）。"""
 
     _MARK = "_xtf_rescue_patch"
+    _WRAP_MARK = "_xtf_rescue_wrapped"
 
     def __init__(self, plugin):
         self.plugin = plugin
         self._patched_cls = None
         self._installed = False
+        self._terminated = False
+        self._wrapped_clients: list[dict[str, Any]] = []
 
     # ───────────────────────────── 安装 / 卸载 ─────────────────────────────
     def install(self) -> bool:
         """包装 ProviderManager.get_model_client（探测式；两代签名一致）。"""
+        global _ACTIVE_RESCUE
         if self._installed:
             return True
         try:
@@ -161,20 +229,29 @@ class ToolRescue:
         except Exception:
             logger.warning("[xml_tag_fixer] 找不到 ProviderManager，工具搭救未启用")
             return False
+        self._terminated = False
         current = ProviderManager.get_model_client
         if getattr(current, self._MARK, False):
-            # 已装过（上次 terminate 没卸干净）：认领即可，不再包第二层
+            # 已装过（上次 terminate 没卸干净 / 热重载）：认领并把所有权转给本实例。
+            # 旧补丁函数通过模块级 _ACTIVE_RESCUE 分派，不会继续使用旧配置。
+            _ACTIVE_RESCUE = self
+            try:
+                setattr(current, "_xtf_rescue_owner", self)
+            except Exception:
+                pass
             self._patched_cls = ProviderManager
             self._installed = True
-            logger.info("[xml_tag_fixer] 工具搭救接管点已存在，本次实例认领")
+            logger.info("[xml_tag_fixer] 工具搭救接管点已存在，本次实例认领并接管分派")
             return True
         original = current
-        mgr = self
 
         def patched_get_model_client(p_self, *args, **kwargs):
             client = original(p_self, *args, **kwargs)
+            active = _ACTIVE_RESCUE
+            if active is None or getattr(active, "_terminated", False):
+                return client
             try:
-                return mgr._wrap_client(client)
+                return active._wrap_client(client)
             except Exception:
                 # 铁律：搭救失败绝不拖垮模型解析（调用方把任何异常都报成
                 # "Default LLM model not configured"，会把排查方向带偏）
@@ -183,19 +260,63 @@ class ToolRescue:
 
         patched_get_model_client._xtf_rescue_original = original
         setattr(patched_get_model_client, self._MARK, True)
+        setattr(patched_get_model_client, "_xtf_rescue_owner", self)
         ProviderManager.get_model_client = patched_get_model_client
+        _ACTIVE_RESCUE = self
         self._patched_cls = ProviderManager
         self._installed = True
         logger.info("[xml_tag_fixer] 工具调用搭救已接管（ProviderManager.get_model_client → chat 翻译层）")
         return True
 
     def uninstall(self) -> None:
+        global _ACTIVE_RESCUE
+        self._terminated = True
+        if _ACTIVE_RESCUE is self:
+            _ACTIVE_RESCUE = None
         cls = self._patched_cls
-        if cls is not None and getattr(cls.get_model_client, self._MARK, False):
-            cls.get_model_client = cls.get_model_client._xtf_rescue_original
-            logger.info("[xml_tag_fixer] 工具搭救已卸载还原")
+        if cls is not None:
+            current = getattr(cls, "get_model_client", None)
+            if (
+                getattr(current, self._MARK, False)
+                and getattr(current, "_xtf_rescue_owner", None) is self
+                and _ACTIVE_RESCUE is None
+            ):
+                try:
+                    cls.get_model_client = current._xtf_rescue_original
+                    logger.info("[xml_tag_fixer] 工具搭救已卸载还原")
+                except Exception:
+                    logger.exception("[xml_tag_fixer] 工具搭救卸载还原失败")
+        self._restore_wrapped_clients()
         self._patched_cls = None
         self._installed = False
+
+    def _restore_wrapped_clients(self) -> None:
+        """Restore wrappers we installed when they are still on top.
+
+        If another ToolRescue instance took over (hot reload), keep the wrappers
+        in place: they dispatch through the module-level active owner.
+        """
+        if _ACTIVE_RESCUE is not None and _ACTIVE_RESCUE is not self:
+            self._wrapped_clients.clear()
+            return
+        for rec in self._wrapped_clients:
+            ref = rec.get("client")
+            client = ref() if ref is not None else None
+            if client is None:
+                continue
+            wrapper = rec.get("wrapper")
+            original = rec.get("original")
+            try:
+                if getattr(client, "chat", None) is wrapper:
+                    setattr(client, "chat", original)
+                    if getattr(client, self._WRAP_MARK, None) is wrapper:
+                        try:
+                            delattr(client, self._WRAP_MARK)
+                        except Exception:
+                            pass
+            except Exception:
+                continue
+        self._wrapped_clients.clear()
 
     def _wrap_client(self, client, _depth: int = 0):
         """在模型客户端实例上包 chat（实例级，仿框架 _guard_model_call）。
@@ -206,42 +327,81 @@ class ToolRescue:
         依然会命中我们的包装 ⇒ 搭救与流式引擎两不误。
         包不了就原样放行（宁可不搭救，绝不可让模型解析报错）。
         """
-        if client is None or _depth > 2:
+        if client is None or _depth > 3:
             return client
-        chat = getattr(client, "chat", None)
+        target = _unwrap_client_chain(client)
+        chat = getattr(target, "chat", None)
         if not callable(chat):
             return client
-        inner = getattr(client, "_wrapped", None)
-        if getattr(client, "_xtf_rescue_wrapped", False) or \
-                (inner is not None and getattr(inner, "_xtf_rescue_wrapped", False)):
+
+        if getattr(chat, self._WRAP_MARK, False):
+            # Current chat is already our wrapper (e.g. marker attr lost on a
+            # restricted object) → do not stack a second wrapper.
             return client
-        original = chat  # 已是绑定方法
-        mgr = self
+
+        marker = getattr(target, self._WRAP_MARK, None)
+        if marker is not None:
+            if callable(marker) and getattr(marker, self._WRAP_MARK, False):
+                if _callable_contains(chat, marker):
+                    return client
+                # Stale marker: wrapper was removed by someone else → clear & rewrap.
+                try:
+                    delattr(target, self._WRAP_MARK)
+                except Exception:
+                    pass
+            else:
+                # Legacy boolean marker (<=1.5.7). If the old wrapper is still on
+                # top, unwrap to its original so old plugin config stops acting.
+                legacy_original = _legacy_chat_original(chat)
+                if legacy_original is not None:
+                    chat = legacy_original
+                try:
+                    delattr(target, self._WRAP_MARK)
+                except Exception:
+                    pass
+
+        original = chat  # 已是绑定方法 / 原 guard
+        rescuer = self
 
         async def chat_rescued(request, *args, **kwargs):
             resp = await original(request, *args, **kwargs)
+            active = _ACTIVE_RESCUE
+            if active is None or getattr(active, "_terminated", False):
+                # No live global owner: fall back to the instance that installed
+                # this wrapper, unless it has already been terminated.
+                active = None if getattr(rescuer, "_terminated", False) else rescuer
+            if active is None:
+                return resp
             try:
                 # 请求级闸门：这次调用压根没给模型工具（直调场景：摘要/决策等）
                 # ⇒ 文本里的工具形状块不是调用尝试 ⇒ 不动（防直调内容被误剥丢文）
-                if getattr(request, "tools", None) or getattr(request, "tool_set", None):
-                    mgr.translate(resp)
+                if getattr(active.plugin, "enabled", True) and (
+                    getattr(request, "tools", None) or getattr(request, "tool_set", None)
+                ):
+                    active.translate(resp)
             except Exception:
                 # 搭救失败绝不影响原响应
                 logger.exception("[xml_tag_fixer] 工具搭救翻译异常（已忽略，原样放行）")
             return resp
 
+        setattr(chat_rescued, self._WRAP_MARK, True)
         try:
-            client.chat = chat_rescued
-            client._xtf_rescue_wrapped = True
+            target.chat = chat_rescued
         except (AttributeError, TypeError):
-            # __slots__ / 代理对象 ⇒ 穿到内层真客户端上包，但**返回外层对象**
-            # （外层可能是 acc 的流式代理 —— 返回内层会把人家的引擎旁路掉）。
-            if inner is not None:
-                self._wrap_client(inner, _depth + 1)
-                return client
+            # __slots__ 代理对象（没有可穿透的 _wrapped）：包不了就放行。
             logger.debug("[xml_tag_fixer] 客户端不可实例包装（%s），跳过搭救",
-                         type(client).__name__)
+                         type(target).__name__)
             return client
+        try:
+            target._xtf_rescue_wrapped = chat_rescued
+        except (AttributeError, TypeError):
+            # 包装已生效；标记写不进去时由 wrapper 自身的 _WRAP_MARK 兜底识别。
+            pass
+        self._wrapped_clients.append({
+            "client": weakref.ref(target),
+            "wrapper": chat_rescued,
+            "original": original,
+        })
         return client
 
     # ───────────────────────────── 翻译主入口 ─────────────────────────────
