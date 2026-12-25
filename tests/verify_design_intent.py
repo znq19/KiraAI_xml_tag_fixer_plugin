@@ -23,7 +23,8 @@ import sys
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-sys.path.insert(0, '/tmp/h')   # 本地 harness（提供 core.* 桩模块）
+if os.path.isdir('/tmp/h'):
+    sys.path.append('/tmp/h')   # 本地 harness（提供 core.* 桩模块；不能遮住插件 main）
 from main import XmlTagFixerPlugin
 
 PASS = 0
@@ -110,13 +111,18 @@ ck("D6 围栏内 < 保留", "x < y" in v, repr(v))
 # D7 语音拆分
 from core.chat import MessageChain
 from core.chat.message_elements import At, Record, Reply
-ch = MessageChain([At("1"), Record(), At("2")])
+def _record():
+    try:
+        return Record("https://example.com/a.mp3")
+    except TypeError:
+        return Record()
+ch = MessageChain([At("1"), _record(), At("2")])
 res = XmlTagFixerPlugin._split_voice_chain(ch)
 recs = sum(1 for c in res if any(isinstance(e, Record) for e in c.message_list))
 ck("D7 语音单独成链", recs == 1, [[type(e).__name__ for e in c.message_list] for c in res])
 
 # D8 只有语音丢 @（刻意取舍）
-ch = MessageChain([At("1"), Record(), At("2")])
+ch = MessageChain([At("1"), _record(), At("2")])
 res = XmlTagFixerPlugin._split_voice_chain(ch)
 allrec = all(isinstance(e, Record) for c in res for e in c.message_list)
 ck("D8 只有语音时丢弃 @/回复（保持既有取舍）", allrec,
@@ -128,9 +134,11 @@ o1 = P({"fallback_strip_tags": True}).fix_xml(raw)
 o2 = P({"fallback_strip_tags": False}).fix_xml(raw)
 ck("D9 开关两侧都可解析", okf(o1) and okf(o2), f"{o1!r} / {o2!r}")
 
-# D10 strip_reasoning_block 关
+# D10 strip_reasoning_block 关（1.7.0：默认不自动包消息，裸文本按 stray_text_policy 保留）
 o = P({"strip_reasoning_block": False}).fix_xml("开场白<msg><text>hi</text></msg>")
-ck("D10 关闭时开场白被丢（旧行为）", "开场白" not in o, o)
+ck("D10 关闭时开场白原样保留（不自动包消息）", "开场白" in o and "<msg>开场白" not in o, o)
+o = P({"strip_reasoning_block": False, "fix_missing_msg": True}).fix_xml("开场白<msg><text>hi</text></msg>")
+ck("D10 关闭杂散+开启补msg时开场白被丢（旧行为）", "开场白" not in o, o)
 o = P({"strip_reasoning_block": True}).fix_xml("开场白<msg><text>hi</text></msg>")
 ck("D10 开启时开场白保留", "开场白" in o, o)
 

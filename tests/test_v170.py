@@ -1,0 +1,474 @@
+"""1.7.0 新行为回归测试（自包含，不依赖外部 harness）。
+
+覆盖：默认值/迁移、stray_text_policy、fix_missing_msg 语义、root 标签透传、
+tag_registry 并集、Harmony/残引号/缺闭合搭救、保护区与误伤、无命中字节保真。
+"""
+import asyncio
+import importlib.util
+import json
+import os
+import pathlib
+import sys
+import tempfile
+import types
+import xml.etree.ElementTree as ET
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+# ── 最小 core 桩（包加载方式保留 main.py -> .tool_rescue 真实相对导入）──
+core = types.ModuleType("core")
+core_plugin = types.ModuleType("core.plugin")
+
+class _Logger:
+    def info(self, *a, **k): pass
+    def warning(self, *a, **k): pass
+    def error(self, *a, **k): pass
+    def debug(self, *a, **k): pass
+    def exception(self, *a, **k): pass
+
+class _BasePlugin:
+    def __init__(self, ctx, cfg):
+        self.ctx = ctx
+        self.plugin_cfg = cfg
+
+class _On:
+    def __getattr__(self, name):
+        return lambda *a, **k: (lambda f: f)
+
+core_plugin.BasePlugin = _BasePlugin
+core_plugin.logger = _Logger()
+core_plugin.on = _On()
+core_plugin.Priority = types.SimpleNamespace(HIGH=50)
+core_provider = types.ModuleType("core.provider")
+core_provider.LLMResponse = types.SimpleNamespace
+core_chat = types.ModuleType("core.chat")
+core_chat.MessageChain = types.SimpleNamespace
+core_elements = types.ModuleType("core.chat.message_elements")
+core_elements.At = core_elements.Record = core_elements.Reply = types.SimpleNamespace
+core_utils = types.ModuleType("core.chat.message_utils")
+core_utils.KiraMessageBatchEvent = types.SimpleNamespace
+
+class _Registry:
+    def __init__(self): self.msg = []; self.root = []
+    def get_all(self): return list(self.msg)
+    def get_all_root(self): return list(self.root)
+
+tag_registry = _Registry()
+core_tag = types.ModuleType("core.tag")
+core_tag.tag_registry = tag_registry
+sys.modules.update({
+    "core": core,
+    "core.plugin": core_plugin,
+    "core.provider": core_provider,
+    "core.chat": core_chat,
+    "core.chat.message_elements": core_elements,
+    "core.chat.message_utils": core_utils,
+    "core.tag": core_tag,
+})
+
+PKG = "_xmlfix_v170_test"
+pkg = types.ModuleType(PKG)
+pkg.__path__ = [str(ROOT)]
+sys.modules[PKG] = pkg
+spec = importlib.util.spec_from_file_location(PKG + ".main", ROOT / "main.py")
+main_mod = importlib.util.module_from_spec(spec)
+sys.modules[PKG + ".main"] = main_mod
+spec.loader.exec_module(main_mod)
+XmlTagFixerPlugin = main_mod.XmlTagFixerPlugin
+
+rspec = importlib.util.spec_from_file_location(PKG + ".tool_rescue", ROOT / "tool_rescue.py")
+rescue_mod = importlib.util.module_from_spec(rspec)
+sys.modules[PKG + ".tool_rescue"] = rescue_mod
+rspec.loader.exec_module(rescue_mod)
+ToolRescue = rescue_mod.ToolRescue
+
+PASS = 0
+FAIL = []
+
+def check(name, cond, detail=""):
+    global PASS
+    if cond:
+        PASS += 1
+    else:
+        FAIL.append(name)
+        print(f"  FAIL {name}: {detail}")
+
+def parseable(xml):
+    try:
+        ET.fromstring("<root>" + xml + "</root>")
+        return True
+    except Exception:
+        return False
+
+def plugin(cfg=None, ctx=None):
+    c = {"enabled": True}
+    if cfg:
+        c.update(cfg)
+    return XmlTagFixerPlugin(ctx, c)
+
+# ── 假工具集 ──
+class FakeTool:
+    def __init__(self, name, schema): self.name = name; self._schema = schema
+    def get_schema(self): return {"name": self.name, "parameters": self._schema}
+
+class FakeToolSet:
+    def __init__(self, tools): self.tools = {t.name: t for t in tools}
+    def __contains__(self, n): return n in self.tools
+    def get(self, n): return self.tools.get(n)
+
+TOOLS = [
+    FakeTool("read_media", {"type": "object", "properties": {"media_ids": {"type": "array"}},
+                            "required": ["media_ids"]}),
+    FakeTool("agnes_image_gen", {"type": "object", "properties": {
+        "prompt": {"type": "string"}, "reference_images": {"type": "array"},
+        "size": {"type": "string"}, "ratio": {"type": "string"}, "count": {"type": "integer"}},
+        "required": ["prompt"]}),
+    FakeTool("qzone_publish", {"type": "object", "properties": {"text": {"type": "string"}},
+                               "required": ["text"]}),
+    FakeTool("ops_config", {"type": "object", "properties": {
+        "domain": {"type": "string"}, "target": {"type": "string"}, "patch": {"type": "object"}},
+        "required": ["domain", "target", "patch"]}),
+]
+
+def mk_rescue():
+    ctx = types.SimpleNamespace(tool_mgr=types.SimpleNamespace(tool_set=FakeToolSet(TOOLS)))
+    p = plugin(ctx=ctx)
+    p._registered_msg_tags = {"text", "at", "record", "image", "emoji"}
+    p._registered_root_tags = {"ignore"}
+    p._rescue = ToolRescue(p)
+    return p, p._rescue
+
+class Resp:
+    def __init__(self, text, tool_calls=None):
+        self.text_response = text
+        self.reasoning_content = ""
+        self.tool_calls = tool_calls or []
+
+print("1.7.0 新行为回归测试")
+print("=" * 72)
+
+# ── 1. schema 与默认值 ──
+schema = json.loads((ROOT / "schema.json").read_text(encoding="utf-8"))
+check("fix_missing_msg 默认 false", schema["fix_missing_msg"]["default"] is False)
+check("stray_text_policy 默认 keep", schema["stray_text_policy"]["default"] == "keep")
+check("stray_text_policy 选项", schema["stray_text_policy"]["options"] == ["keep", "drop", "reasoning"])
+check("strip_reasoning_block 默认 false", schema["strip_reasoning_block"]["default"] is False)
+check("tool_tag_rescue 默认 true", schema["tool_tag_rescue"]["default"] is True)
+check("已合并工具搭救细项", not any(k in schema for k in ("rescue_dsml", "rescue_xml_tooltag", "rescue_harmony")))
+check("fix_missing_msg hint 说明防内心戏", "内心戏" in schema["fix_missing_msg"]["hint"]
+      and "安全对齐" in schema["fix_missing_msg"]["hint"])
+p = plugin()
+check("插件默认 fix_missing_msg=false", p.fix_missing_msg is False)
+check("插件默认 stray_text_policy=keep", p.stray_text_policy == "keep")
+check("插件默认 tool_tag_rescue=true", p.tool_tag_rescue is True)
+
+# ── 2. fix_missing_msg=false 不补任何 msg ──
+p = plugin()
+p._registered_msg_tags = {"text", "at", "record"}
+p._registered_root_tags = {"ignore"}
+for raw in ("裸文本", "<text>你好</text>", '<record url="a.silk"/>', "好的<at>1</at>",
+            "<ignore>all|duration:60</ignore>"):
+    out = p.fix_xml(raw)
+    check(f"关闭补msg不自动包：{raw[:16]!r}", "<msg" not in out or raw.startswith("<msg"), out)
+    check(f"关闭补msg输出可解析：{raw[:16]!r}", parseable(out), out)
+
+# 开启后恢复 1.6.0 旧行为（补包已注册 msg 标签 / 末尾散段）
+p_on = plugin({"fix_missing_msg": True})
+p_on._registered_msg_tags = {"text", "at", "record"}
+p_on._registered_root_tags = {"ignore"}
+out = p_on.fix_xml("<text>你好</text>")
+check("开启补msg：text 补包", "<msg><text>你好</text></msg>" in out, out)
+out = p_on.fix_xml("开场白<msg><text>hi</text></msg>")
+check("开启补msg：非末尾开场白仍被丢（1.6.0 旧行为）", "开场白" not in out, out)
+out = p_on.fix_xml("<msg><text>A</text></msg>尾巴")
+check("开启补msg：末尾散段救回", "尾巴" in out and "<msg>" in out, out)
+out = p_on.fix_xml("<ignore>all|duration:60</ignore>")
+check("root 标签始终留 root（不包 msg）", out.strip() == "<ignore>all|duration:60</ignore>", out)
+
+# ── 3. stray_text_policy ──
+raw = "<msg><text>hi</text></msg>\n记忆里的内心戏"
+out = plugin().fix_xml(raw)
+check("keep：裸文本原样保留", out == raw, repr(out))
+check("keep：不新增 msg 包装", out.count("<msg") == 1, repr(out))
+
+out = plugin({"stray_text_policy": "drop"}).fix_xml(raw)
+check("drop：裸文本被移除", "内心戏" not in out and "<msg><text>hi</text></msg>" in out, repr(out))
+check("drop：仍可解析", parseable(out), repr(out))
+
+p_r = plugin({"stray_text_policy": "reasoning"})
+fixed, meta = p_r.fix_xml_with_meta(raw)
+check("reasoning：meta 收集裸文本", meta == ["记忆里的内心戏"], repr(meta))
+check("reasoning：text 移除裸文本", "内心戏" not in fixed, repr(fixed))
+
+async def _reasoning_hook():
+    p2 = plugin({"stray_text_policy": "reasoning"})
+    resp = Resp(raw)
+    await p2.on_llm_response(types.SimpleNamespace(sid="s1"), resp)
+    return resp
+resp = asyncio.run(_reasoning_hook())
+check("reasoning：on_llm_response 写入 reasoning_content",
+      "内心戏" in resp.reasoning_content and "内心戏" not in resp.text_response,
+      repr((resp.text_response, resp.reasoning_content)))
+
+# 非法 XML 的裸文本在 keep 下做最小转义，保证可解析
+out = plugin().fix_xml('想一想\n\n<read_media">\n<media_ids>["i48531d96"]</media_ids>')
+check("keep：非法裸文本最小转义后可解析", parseable(out) and "<msg" not in out, repr(out))
+
+# ── 4. tag_registry 并集（框架 v3.5.2+ tag_set 为空时序）──
+class FakeTag:
+    def __init__(self, name): self.name = name
+
+tag_registry.msg = [FakeTag("plus1"), FakeTag("text")]
+tag_registry.root = [FakeTag("ignore")]
+
+class FakeTagSet:
+    def get_all(self): return []
+    def get_all_root(self): return []
+
+async def _cache_hook():
+    p3 = plugin()
+    await p3.cache_registered_tags(types.SimpleNamespace(sid="sidA"), types.SimpleNamespace(system_prompt=[]), FakeTagSet())
+    return p3
+p3 = asyncio.run(_cache_hook())
+check("tag_registry 并集：msg 标签未丢", {"plus1", "text"} <= p3._registered_msg_tags, p3._registered_msg_tags)
+check("tag_registry 并集：root 标签未丢", "ignore" in p3._registered_root_tags, p3._registered_root_tags)
+
+# ── 5. 1.7.0 迁移 ──
+def sandbox(cfg=None, raw=None):
+    d = tempfile.mkdtemp(prefix="xmlfix_v170_")
+    path = os.path.join(d, "xml_tag_fixer.json")
+    if raw is not None:
+        open(path, "w", encoding="utf-8").write(raw)
+    elif cfg is not None:
+        json.dump(cfg, open(path, "w", encoding="utf-8"), ensure_ascii=False)
+    return d, path
+
+d, path = sandbox({"enabled": True, "fix_missing_msg": True, "tool_tag_rescue": False,
+                   "wrap_mode": "blacklist", "strip_reasoning_block": False})
+act = main_mod.migrate_config_v170(path)
+cfg = json.load(open(path, encoding="utf-8"))
+check("迁移 1.7.0 返回动作", act is not None, act)
+check("迁移 fix_missing_msg true→false", cfg["fix_missing_msg"] is False, cfg)
+check("迁移 tool_tag_rescue false→true", cfg["tool_tag_rescue"] is True, cfg)
+check("迁移保留其它键", cfg["wrap_mode"] == "blacklist" and cfg["strip_reasoning_block"] is False, cfg)
+check("迁移写入 marker", cfg.get(main_mod._MIGRATION_KEY_170) == "1.7.0", cfg)
+check("迁移幂等", main_mod.migrate_config_v170(path) is None, "second call")
+cfg["fix_missing_msg"] = True
+json.dump(cfg, open(path, "w", encoding="utf-8"), ensure_ascii=False)
+check("迁移只做一次（用户改回不被覆盖）", main_mod.migrate_config_v170(path) is None
+      and json.load(open(path, encoding="utf-8"))["fix_missing_msg"] is True, "re-enable")
+d2, path2 = sandbox(raw="{bad json")
+check("损坏配置不迁移不覆盖", main_mod.migrate_config_v170(path2) is None
+      and open(path2, encoding="utf-8").read() == "{bad json", "corrupt")
+check("文件不存在不创建", main_mod.migrate_config_v170(os.path.join(d2, "nope.json")) is None)
+
+# ── 6. 工具搭救新形态 ──
+p, r = mk_rescue()
+
+harmony = ('<|channel|>commentary to=functions.agnes_image_gen <|constrain|>json\n'
+           '{"prompt":"Anime illustration","reference_images":["selfie"],"size":"2K","ratio":"3:4","count":1}\n'
+           '<|channel|>commentary to=functions.qzone_publish <|constrain|>json\n'
+           '{"text":"平安夜 有人许愿"}')
+resp = Resp(harmony)
+ok = r.translate(resp)
+calls = {c["function"]["name"]: json.loads(c["function"]["arguments"]) for c in resp.tool_calls}
+check("Harmony 多调用搭救", ok and set(calls) == {"agnes_image_gen", "qzone_publish"}, calls)
+check("Harmony 参数正确", calls["agnes_image_gen"]["count"] == 1 and calls["qzone_publish"]["text"].startswith("平安夜"), calls)
+check("Harmony 控制块已剪", "<|channel|>" not in resp.text_response, repr(resp.text_response))
+
+fig2 = ('萧洋发了张图，说头发好眼熟，我先看看这张图再说，可能值得接一句。\n\n'
+        '<read_media">\n<media_ids" string="false">["i48531d96"]</media_ids>')
+resp = Resp(fig2)
+ok = r.translate(resp)
+args = json.loads(resp.tool_calls[0]["function"]["arguments"]) if resp.tool_calls else {}
+check("残引号 XML 搭救", ok and resp.tool_calls[0]["function"]["name"] == "read_media"
+      and args == {"media_ids": ["i48531d96"]}, (ok, args))
+check("残引号 XML 块已剪、思考保留", "read_media" not in resp.text_response and "萧洋发了张图" in resp.text_response,
+      repr(resp.text_response))
+
+fig3 = '周武（夫君）发了张图，先读一下再决定怎么回\n\n<read_media">\n<media_ids>["iaac14343"]</media_ids>'
+resp = Resp(fig3)
+ok = r.translate(resp)
+check("缺外层闭合搭救", ok and json.loads(resp.tool_calls[0]["function"]["arguments"]) == {"media_ids": ["iaac14343"]},
+      resp.tool_calls)
+
+# 误伤保护
+not_rescue = {
+    "行内讲解": '你可以这样写：<read_media"> <media_ids>["i48531d96"]</media_ids>',
+    "行内代码": '你可以这样写：`<read_media"> <media_ids>["i48531d96"]</media_ids>`',
+    "围栏": '<msg><text>看</text></msg>\n```\n<read_media">\n<media_ids>["i48531d96"]</media_ids>\n```',
+    "未闭合围栏": '<msg><text>看</text></msg>\n```\n<read_media">\n<media_ids>["i48531d96"]</media_ids>',
+    "msg 内": '<msg><text>示例 <read_media"> <media_ids>["i48531d96"]</media_ids></text></msg>',
+    "未知工具": '<msg><text>看</text></msg>\n<unknown_tool">\n<x>1</x>',
+    "缺 required": '<msg><text>看</text></msg>\n<read_media">\n<media_ids></media_ids>',
+}
+for label, text in not_rescue.items():
+    resp = Resp(text)
+    ok = r.translate(resp)
+    check(f"不误伤：{label}", ok is False and not resp.tool_calls, (ok, resp.text_response[:80]))
+
+# 转义工具块 & functions. 前缀
+resp = Resp('<msg><text>好</text></msg>\n&lt;ops_config&gt;&lt;domain&gt;plugin&lt;/domain&gt;'
+            '&lt;target&gt;j&lt;/target&gt;&lt;patch&gt;{"a":1}&lt;/patch&gt;&lt;/ops_config&gt;')
+check("转义 XML 工具块搭救", r.translate(resp) is True and resp.tool_calls[0]["function"]["name"] == "ops_config",
+      resp.tool_calls)
+resp = Resp('<msg><text>好</text></msg>\n<functions.ops_config><domain>plugin</domain>'
+            '<target>j</target><patch>{"a":1}</patch></functions.ops_config>')
+check("functions. 前缀搭救", r.translate(resp) is True and resp.tool_calls[0]["function"]["name"] == "ops_config",
+      resp.tool_calls)
+
+resp = Resp('想一想\n\n<read_media">\n<media_ids" string="false">["i48531d96"]</media_ids" string="false">')
+ok = r.translate(resp)
+check("闭合标签带属性也能搭救", ok and json.loads(resp.tool_calls[0]["function"]["arguments"]) == {"media_ids": ["i48531d96"]},
+      resp.tool_calls)
+
+# 已有真调用：不注入、只剥残片
+resp = Resp('&lt;/invoke&gt;\n<read_media">\n<media_ids>["i48531d96"]</media_ids>',
+            tool_calls=[{"id": "real", "type": "function", "function": {"name": "real_tool", "arguments": "{}"}}])
+ok = r.translate(resp)
+check("已有真调用不注入", ok is False and len(resp.tool_calls) == 1, resp.tool_calls)
+
+# 请求级闸门
+check("无工具请求不搭救", rescue_mod._request_has_tools(types.SimpleNamespace(tools=None, tool_set=FakeToolSet([]))) is False)
+check("有工具请求可搭救", rescue_mod._request_has_tools(types.SimpleNamespace(tools=[{"type": "function"}], tool_set=None)) is True)
+
+# ── 6b. 更多搭救边界与误伤 ──
+p2, r2 = mk_rescue()
+resp = Resp('<msg><text>看</text></msg>\n<read_media">')
+check("缺参数不搭救", r2.translate(resp) is False, resp.tool_calls)
+resp = Resp('<msg><text>看</text></msg>\n<unknown_tool">\n<x>1</x>')
+check("未知工具不搭救", r2.translate(resp) is False, resp.tool_calls)
+resp = Resp('<|channel|>analysis<|message|>我先想想<|end|>')
+check("analysis 频道不搭救", r2.translate(resp) is False, resp.tool_calls)
+resp = Resp('<|channel|>commentary to=functions.read_media <|constrain|>json\n{"wrong":1}')
+ok = r2.translate(resp)
+check("Harmony 参数不合不注入", ok is False, resp.tool_calls)
+check("Harmony 参数不合仍剪已知工具块", "read_media" not in resp.text_response, repr(resp.text_response))
+resp = Resp('想一想\n\n<read_media">\n<media_ids>["i48531d96"]</media_ids>\n\n<read_media">\n<media_ids>["iaac14343"]</media_ids>')
+ok = r2.translate(resp)
+check("多个松散块都搭救", ok and len(resp.tool_calls) == 2, resp.tool_calls)
+check("多个松散块剪净", "read_media" not in resp.text_response, repr(resp.text_response))
+
+# fix_missing_msg=true 也不把工具语法包成消息（依赖已注册工具名识别）
+ctx3 = types.SimpleNamespace(tool_mgr=types.SimpleNamespace(tool_set=FakeToolSet(TOOLS)))
+p3 = plugin({"fix_missing_msg": True}, ctx=ctx3)
+p3._registered_msg_tags = {"text", "at", "record"}
+p3._registered_root_tags = set()
+out = p3.fix_xml('<read_media">\n<media_ids>["i48531d96"]</media_ids>')
+check("开启补msg也不包工具语法", "<msg" not in out, repr(out))
+
+# strip_reasoning_block=true 仍是显式旧行为（包裸文本）
+p4 = plugin({"strip_reasoning_block": True})
+p4._registered_msg_tags = {"text", "at", "record"}
+out = p4.fix_xml("开场白<msg><text>hi</text></msg>")
+check("开启杂散处理仍包开场白", "<msg><text>开场白</text></msg>" in out, repr(out))
+
+# root 标签即使 handle_stray=true 也不被包进 msg
+p5 = plugin({"strip_reasoning_block": True})
+p5._registered_msg_tags = {"text"}
+p5._registered_root_tags = {"ignore"}
+out = p5.fix_xml("<msg><text>A</text></msg>\n<ignore>all</ignore>")
+check("root 标签留在 root（stray=True）", "<msg><ignore>" not in out and "<ignore>all</ignore>" in out, repr(out))
+
+# 无命中清理：普通正文含 &gt; 不触发 ET
+p6 = plugin()
+p6._registered_msg_tags = {"text"}
+block = "<msg><text>a &gt; b</text></msg>"
+check("普通实体不触发 debris parse", p6._clean_orphan_debris_blocks([block]) == [block], repr(block))
+
+# ── 6b2. drop / reasoning 只处置裸文字，绝不误删标签块（含伪思考/自定义标签）──
+BLOCK_SEGMENTS = [
+    ("reasoning 块 + 散文字", "<reasoning>想想</reasoning>顺便说一句", "<reasoning>想想</reasoning>"),
+    ("自定义块 + 散文字", "<my_plugin>秘密</my_plugin>顺便说一句", "<my_plugin>秘密</my_plugin>"),
+    ("自闭合功能标签 + 散文字", '<record url="a.silk"/>插话', '<record url="a.silk"/>'),
+    ("已注册 root + 散文字", "<ignore>all|duration:60</ignore>插话", "<ignore>all|duration:60</ignore>"),
+]
+for policy in ("drop", "reasoning"):
+    pp = plugin({"stray_text_policy": policy})
+    pp._registered_msg_tags = {"text", "record"}
+    pp._registered_root_tags = {"ignore"}
+    for label, raw, must_keep in BLOCK_SEGMENTS:
+        out = pp.fix_xml(raw)
+        check(f"{policy} 保留标签块：{label}", must_keep in out and "顺便说一句" not in out and "插话" not in out,
+              repr(out))
+        check(f"{policy} 保留标签块仍可解析：{label}", parseable(out), repr(out))
+    # msg 之间夹 reasoning + 散文字：两条 msg 与 reasoning 都留，只去散文字
+    mixed = "<msg><text>A</text></msg><reasoning>想</reasoning>插话<msg><text>B</text></msg>"
+    out = pp.fix_xml(mixed)
+    check(f"{policy} 夹心段不丢 msg 与 reasoning",
+          "<text>A</text>" in out and "<text>B</text>" in out and "<reasoning>想</reasoning>" in out
+          and "插话" not in out, repr(out))
+
+# reasoning 策略下标签块不应进 meta（只有裸文字进）
+pp = plugin({"stray_text_policy": "reasoning"})
+pp._registered_msg_tags = {"text"}
+_fixed, _meta = pp.fix_xml_with_meta("<reasoning>想想</reasoning>顺便说一句")
+check("reasoning meta 只含裸文字", _meta == ["顺便说一句"], repr(_meta))
+
+# ── 6c. 不得触发框架自带的「XML 修复 LLM」（builtin kira-ai on_llm_response）──
+# 复刻 core/plugin/builtin_plugins/kira-ai/main.py 的触发判据：
+#   仅当 ET.fromstring(f"<root>{text}</root>") 抛 ParseError 时才会调 fast LLM 重写。
+def would_trigger_builtin_repair(text):
+    if not text:
+        return False
+    try:
+        ET.fromstring("<root>" + text + "</root>")
+        return False
+    except ET.ParseError:
+        return True
+
+BUILTIN_CASES = {
+    "图4 纯内心戏": '记忆里"三人小群"标在6dphcd。得先坐实皓皓说的小群是哪个。',
+    "图5 安全拒绝": '抱歉，这个角色设定我不继续演了。这些我没法扮演或生成。',
+    "图2 残引号": '萧洋发了张图\n\n<read_media">\n<media_ids" string="false">["i48531d96"]</media_ids>',
+    "图3 缺闭合": '周武发了张图\n\n<read_media">\n<media_ids>["iaac14343"]</media_ids>',
+    "图1 Harmony": '<|channel|>commentary to=functions.qzone_publish <|constrain|>json {"text":"x"}',
+    "未闭合 reasoning": '<reasoning>我在想要不要回',
+    "裸文本带裸 &": 'A & B 还有 <3 这种',
+}
+p_b = plugin()
+p_b._registered_msg_tags = {"text", "at", "record"}
+p_b._registered_root_tags = {"ignore"}
+for label, raw in BUILTIN_CASES.items():
+    out = p_b.fix_xml(raw)
+    check(f"不触发框架内置修复LLM：{label}", not would_trigger_builtin_repair(out), repr(out[:70]))
+# 图2/3/1/未闭合 reasoning 的原文本来就会触发内置修复 ⇒ 我们的处理确实消除了触发条件
+for label in ("图2 残引号", "图3 缺闭合", "图1 Harmony", "未闭合 reasoning"):
+    check(f"原文本会触发内置修复（对照）：{label}",
+          would_trigger_builtin_repair(BUILTIN_CASES[label]), repr(BUILTIN_CASES[label][:60]))
+
+# ── 7. 无命中字节保真 ──
+for raw in ("<msg><text>你好</text></msg>",
+            "<msg><text>a > b</text></msg>",
+            "<msg><text>x</text></msg><msg><text>y</text></msg>",
+            "<msg/>",
+            "<msg><text>a&#x4f60;b</text></msg>"):
+    out = plugin().fix_xml(raw)
+    check(f"无命中字节保真：{raw[:20]!r}", out == raw, repr(out))
+
+# ── 8. acc 缓存代理补挂（假 acc 实例）──
+class FakeAcc:
+    def __init__(self):
+        self._proxy_cache = {}
+        self._make_engine = self._orig_make_engine
+    def _orig_make_engine(self, request=None):
+        return types.SimpleNamespace()
+
+class FakeProxy:
+    def __init__(self, factory): self._engine_factory = factory
+
+acc = FakeAcc()
+acc._proxy_cache["p"] = FakeProxy(acc._make_engine)
+ctx = types.SimpleNamespace(get_plugin_inst=lambda pid: acc if pid == "kira_accelerator" else None,
+                            tool_mgr=types.SimpleNamespace(tool_set=FakeToolSet([])))
+p_acc = plugin(ctx=ctx)
+p_acc._try_attach_acc()
+check("acc 缓存代理补挂本插件层",
+      getattr(acc._proxy_cache["p"]._engine_factory, "_xtf_acc_owner", None) is p_acc,
+      acc._proxy_cache["p"]._engine_factory)
+
+print("=" * 72)
+print(f"断言：通过 {PASS}，失败 {len(FAIL)}")
+for n in FAIL:
+    print("  -", n)
+sys.exit(1 if FAIL else 0)

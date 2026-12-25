@@ -412,14 +412,17 @@ def test_failure_isolation():
 
 # ═══════════════════════════ 7.5 默认状态 ═══════════════════════════
 def test_defaults_off():
-    print("\n## 7.5) 默认值：搭救默认关（开箱零行为变化）")
+    print("\n## 7.5) 默认值：1.7.0 起工具搭救默认开启（旧用户一次性迁移）")
     import json as _json
     schema = _json.loads((ROOT / "schema.json").read_text(encoding="utf-8"))
-    check("schema tool_tag_rescue 默认 False", schema["tool_tag_rescue"]["default"] is False)
+    check("schema tool_tag_rescue 默认 True", schema["tool_tag_rescue"]["default"] is True)
     check("schema rescue_feedback 默认 False", schema["rescue_feedback"]["default"] is False)
+    check("schema 已合并细项（无 rescue_dsml/rescue_xml_tooltag/rescue_harmony）",
+          "rescue_dsml" not in schema and "rescue_xml_tooltag" not in schema
+          and "rescue_harmony" not in schema)
     src = (ROOT / "main.py").read_text(encoding="utf-8")
-    check("main.py 兜底默认 False",
-          'cfg.get("tool_tag_rescue", False)' in src)
+    check("main.py 兜底默认 True",
+          'cfg.get("tool_tag_rescue", True)' in src)
     # 装最小桩再导 main（顶部导入需要这些符号；搭救模块在 initialize 里惰性导入）
     import types as _t
     cp = sys.modules["core.plugin"]

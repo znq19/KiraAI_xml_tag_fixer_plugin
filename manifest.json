@@ -1,10 +1,11 @@
 {
   "display_name": "XML 结构修复器（补全msg/text标签）",
   "plugin_id": "xml_tag_fixer",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "author": "znq19",
-  "description": "自动补全 AI 输出中缺失的 <msg> 和 <text> 标签，防止消息解析失败。默认黑名单模式，不误伤自定义标签。",
+  "description": "修复 AI 输出中的畸形 XML 结构，并可把写成文本的工具调用搭救成原生 tool_calls。默认不再自动补 <msg>（避免把模型内心戏/安全对齐拒绝暴露到群里），需要旧版补包能力可在设置里打开。",
   "repo": "https://github.com/znq19/KiraAI_xml_tag_fixer_plugin",
+  "core_version": ">=2.24.3",
   "icon": "icon.png",
   "tags": [
     "必安",
@@ -13,6 +14,7 @@
     "tag-fixer",
     "tool-rescue",
     "dsml",
+    "harmony",
     "llm-output"
   ]
 }

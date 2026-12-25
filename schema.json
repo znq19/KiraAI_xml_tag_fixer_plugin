@@ -14,8 +14,8 @@
   "fix_missing_msg": {
     "name": "补全缺失的msg标签",
     "type": "switch",
-    "default": true,
-    "hint": "如果没有 <msg> 根标签，自动添加"
+    "default": false,
+    "hint": "默认关闭。开启后会把缺少 <msg> 的文字和功能标签（如 <at>、<record>、<text>）自动补包成消息发出（恢复旧版修复能力）。关闭是为了防止把模型的内心戏、安全对齐拒绝等没包标签的内容暴露到群里；需要修「忘写 <msg>」时再打开。"
   },
   "fix_double_brackets": {
     "name": "修复双尖括号",
@@ -110,7 +110,18 @@
     "name": "处理 msg 外杂散内容",
     "type": "switch",
     "default": false,
-    "hint": "处理 <msg> 之外的内容。关闭（1.5.0 起默认）：msg 外的裸文本（模型的规划/旁白/心声）不发出去，避免暴露思考过程；但「忘带 msg 的已注册功能标签」（语音/图片/@/表情）仍会自动补包，修复能力不受影响。开启：msg 外的散文字也会包成消息发出（会看到模型的心声，如「让我想想…我该查一下」），另外 reasoning/think 等未注册标签内部转义后原位保留、忘包 msg 的功能标签补包、未闭合注册标签补全。"
+    "hint": "默认关闭。关闭时：msg 外裸文本按「msg 外裸文本处理」执行，不会自动包成消息；未注册标签（reasoning/think 等）原样保留；功能标签是否补包由「补全缺失的msg标签」决定。开启：msg 外散文字也会包成消息发出（会看到模型内心戏，慎开）。"
+  },
+  "stray_text_policy": {
+    "name": "msg 外裸文本处理",
+    "type": "enum",
+    "options": [
+      "keep",
+      "drop",
+      "reasoning"
+    ],
+    "default": "keep",
+    "hint": "默认 keep：不处理，原样留在历史里但不发送（框架本来就不发没有 <msg> 的裸文本）。drop：丢弃这些裸文本。reasoning：转存到模型思考区（reasoning_content），不进消息也不丢历史。仅在「补全缺失的msg标签」和「处理 msg 外杂散内容」都关闭时生效。"
   },
   "merge_marker_span_msgs": {
     "name": "合并跨消息的 [xxx] 标记对",
@@ -146,20 +157,8 @@
   "tool_tag_rescue": {
     "name": "工具调用搭救（DeepSeek 救星）",
     "type": "switch",
-    "default": false,
-    "hint": "默认关闭。打开后：模型把工具调用写成文本（自造XML标签/DSML泄漏）时，自动翻译成框架原生 tool_calls 执行——执行/回灌/续跑全走框架原生路径，模型无感。已注册输出标签、msg内、代码围栏内、讲解语境一律不碰；本轮已有真调用时只剥残片不重复执行"
-  },
-  "rescue_dsml": {
-    "name": "搭救 DSML 泄漏",
-    "type": "switch",
     "default": true,
-    "hint": "覆盖 <｜DSML｜invoke> 及退化形态（缺包裹头/双管变体/裸 parameter 标签），vllm #48931/#51914 实锤的上游泄漏"
-  },
-  "rescue_xml_tooltag": {
-    "name": "搭救 XML 化调用",
-    "type": "switch",
-    "default": true,
-    "hint": "覆盖模型自造的 <工具名><参数>…</参数></工具名> 写法（内层转义与否都认），如 <ops_config>"
+    "hint": "默认开启。模型把工具调用写成文本时（DSML 泄漏、自造 XML 工具标签、残引号/漏闭合的 <read_media\"> 等、<|channel|>commentary 频道），自动翻译成框架原生 tool_calls 执行，执行/回灌/续跑全走框架原生路径。已注册输出标签、<msg> 内、代码/行内代码内、非已注册工具、参数不符合 schema 都不会碰；本轮已有真调用时只清残片、不重复执行。"
   },
   "rescue_feedback": {
     "name": "搭救提示反馈",

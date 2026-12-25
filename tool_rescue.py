@@ -14,13 +14,16 @@
   模型客户端实例上包一层 `chat`（与框架自己的 `_guard_model_call` 同款手法）。
 - 签名一律透传（*args/**kwargs），幂等标记，卸载只在「当前实现是我们装的」时还原。
 
+1.7.0：统一由 `tool_tag_rescue` 一个总开关控制所有形态（DSML / XML 工具标签 /
+残引号·缺闭合 XML / Harmony 频道 / 转义形态）。
+
 不误伤原则（每条都有测试）：
-- 已注册输出标签（含插件自定义根标签）永不碰；
-- `<msg>` 内、代码围栏内的内容永不碰（讲解/示例场景）；
-- 块前有「示例/例如/写法/格式如下」等讲解语境时不碰（可关）；
+- 请求真的带工具才翻译；已注册输出标签（含插件自定义根标签）永不碰；
+- `<msg>` 内、代码围栏（含未闭合）、行内代码内的内容永不碰；
+- 新增的松散形态（残引号/缺闭合）只认行首候选 + 闭合参数 + schema 通过；
 - 本轮已有真实 tool_calls 时只剥泄漏残片、绝不重复执行（防双执行）；
 - 参数按工具 JSON schema 校验+类型归一，不合法不执行；
-- 同轮同 (工具+参数) 幂等去重。
+- 同轮同 (工具+参数) 幂等去重；只剪被救块，周围文本原样保留。
 """
 from __future__ import annotations
 
@@ -56,6 +59,19 @@ _XML_PARAM = re.compile(r"<([a-zA-Z_]\w*)>(.*?)</\1>", re.S)
 # 属性参数：name="value" 或 name='value'（值经 unescape + JSON 归一）
 _XML_ATTR = re.compile(r"""([a-zA-Z_][\w-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')""")
 
+# ── 1.7.0 新增：Harmony 频道 / 残引号·缺闭合 XML 工具调用 ────────────────────
+# gpt-oss 等模型的文本态频道：<|channel|>commentary to=functions.NAME <|constrain|>json {...}
+_HARMONY_CHANNEL = re.compile(
+    r"<\|channel\|>\s*([A-Za-z_]+)(?:\s+to=functions\.([A-Za-z_][\w.-]*))?")
+_HARMONY_TAIL_TOKENS = re.compile(r"\s*(?:<\|(?:call|return|end)\|>)+")
+# 行首候选头（松散形态专用：残引号 / 缺外层闭合 / functions. 前缀）
+_LOOSE_TOOL_HEAD = re.compile(
+    r"(?m)^[ \t]*<(?P<name>(?:functions\.)?[A-Za-z_][\w.-]*)(?P<q>[\"']?)(?P<attrs>[^<>\n]*?)>")
+# 参数标签：容忍名字后残引号 / 属性 / 闭合标签带属性（如 </text string="false">）
+_LOOSE_PARAM = re.compile(
+    r"<([A-Za-z_][\w.-]*)[\"']?(?:\s[^<>]*)?>(.*?)</\1[^<>]*>", re.S)
+_LOOSE_CLOSE_QUOTE = re.compile(r"(<\/?[A-Za-z_][\w.-]*)[\"'](?=\s|>|/)")
+
 # 工具调用碎片（永远不可能是正文内容）：闭合符/标记，裸或实体转义形态。
 # 用于"只剥不执行"的兜底清理（比如模型退化刷出几百条 </invoke> 的 flood）。
 _DEBRIS_NAMES = r"(?:invoke|parameter|tool_calls|calls|function_calls|functions)"
@@ -70,12 +86,90 @@ _XML_TOOL_ESC = re.compile(r"&lt;([a-zA-Z_]\w*)&gt;.*?&lt;/\1&gt;", re.S)
 
 # ── 保护区（绝不碰）────────────────────────────────────────────────────────
 _MSG_REGION = re.compile(r"<msg\b.*?</msg>|<msg\s*/>", re.S)
-_FENCE_REGION = re.compile(r"```.*?```", re.S)
+_FENCE_REGION = re.compile(r"```.*?(?:```|\Z)", re.S)
+
+
+def _inline_code_spans(text: str) -> list:
+    """行内代码（`...` / ``...``）保护区；未闭合的反引号不保护（与常见实现一致）。"""
+    spans = []
+    i, n = 0, len(text)
+    while i < n:
+        if text[i] != "`":
+            i += 1
+            continue
+        j = i
+        while j < n and text[j] == "`":
+            j += 1
+        ticks = text[i:j]
+        end = text.find(ticks, j)
+        if end == -1:
+            i = j
+            continue
+        stop = end + len(ticks)
+        spans.append((i, stop))
+        i = stop
+    return spans
+
 
 def _protected_spans(text: str) -> list:
-    spans = [ (m.start(), m.end()) for m in _MSG_REGION.finditer(text) ]
-    spans += [ (m.start(), m.end()) for m in _FENCE_REGION.finditer(text) ]
+    spans = [(m.start(), m.end()) for m in _MSG_REGION.finditer(text)]
+    spans += [(m.start(), m.end()) for m in _FENCE_REGION.finditer(text)]
+    spans += _inline_code_spans(text)
     return spans
+
+
+_KNOWN_TOOL_PATTERN_CACHE: dict = {}
+
+
+def _known_tool_hit(text: str, known_tools) -> bool:
+    """低成本判断文本里是否可能出现「已知工具名标签」（无命中直接跳过全量扫描）。"""
+    if not known_tools:
+        return False
+    if "<" not in text and "&lt;" not in text:
+        return False
+    key = frozenset(known_tools)
+    pat = _KNOWN_TOOL_PATTERN_CACHE.get(key)
+    if pat is None:
+        names = "|".join(re.escape(n) for n in sorted(key, key=len, reverse=True) if n)
+        if not names:
+            return False
+        try:
+            pat = re.compile(
+                r"(?:<|&lt;)(?:functions\.)?(?:" + names + r")(?=[\s/>\"']|&gt;)")
+        except re.error:
+            return False
+        if len(_KNOWN_TOOL_PATTERN_CACHE) > 8:
+            _KNOWN_TOOL_PATTERN_CACHE.clear()
+        _KNOWN_TOOL_PATTERN_CACHE[key] = pat
+    return pat.search(text) is not None
+
+
+def _has_any_candidate(text: str, known_tools=None) -> bool:
+    """无命中快路径：文本里完全没有任何工具调用形态时直接跳过全量扫描。"""
+    if not text:
+        return False
+    low = text.lower()
+    if ("<|channel|>" in text or "dsml" in low or "<invoke" in low
+            or "<parameter" in low or "</invoke" in low or "</parameter" in low
+            or "tool_calls" in low):
+        return True
+    return _known_tool_hit(text, known_tools or ())
+
+
+def _request_has_tools(request) -> bool:
+    """请求级闸门：这次调用真的带工具才做搭救（摘要/决策等直调不碰）。"""
+    try:
+        if getattr(request, "tools", None):
+            return True
+        ts = getattr(request, "tool_set", None)
+        if ts is None:
+            return False
+        tools = getattr(ts, "tools", None)
+        if tools is not None:
+            return bool(tools)
+        return bool(ts)
+    except Exception:
+        return False
 
 
 def strip_tool_debris(text: str, known_tools=None) -> str:
@@ -90,7 +184,8 @@ def strip_tool_debris(text: str, known_tools=None) -> str:
     """
     has_markup = ("invoke" in text or "parameter" in text
                   or "DSML" in text or "tool_calls" in text)
-    if not has_markup and not known_tools:
+    tool_hit = _known_tool_hit(text, known_tools) if known_tools else False
+    if not has_markup and not tool_hit:
         return text
     if not text:
         return text
@@ -102,7 +197,7 @@ def strip_tool_debris(text: str, known_tools=None) -> str:
     for dm in _DSML_ANY.finditer(text):
         if not _in_protected(spans, dm.start(), dm.end()):
             cuts.append((dm.start(), dm.end()))
-    if known_tools:
+    if known_tools and tool_hit:
         for m in _XML_TOOL.finditer(text):
             name = m.group("name")
             if name not in known_tools:
@@ -150,7 +245,7 @@ _ACTIVE_RESCUE = None
 
 def _callable_contains(fn: Any, target: Any, depth: int = 0, seen: set[int] | None = None) -> bool:
     """Return True when target appears in fn's wrapper/closure chain."""
-    if fn is None or target is None or depth > 6:
+    if fn is None or target is None or depth > 10:
         return False
     if fn is target or getattr(fn, "__func__", None) is target:
         return True
@@ -327,7 +422,7 @@ class ToolRescue:
         依然会命中我们的包装 ⇒ 搭救与流式引擎两不误。
         包不了就原样放行（宁可不搭救，绝不可让模型解析报错）。
         """
-        if client is None or _depth > 3:
+        if client is None or _depth > 5:
             return client
         target = _unwrap_client_chain(client)
         chat = getattr(target, "chat", None)
@@ -373,11 +468,9 @@ class ToolRescue:
             if active is None:
                 return resp
             try:
-                # 请求级闸门：这次调用压根没给模型工具（直调场景：摘要/决策等）
+                # 请求级闸门：这次调用真的带了工具才做搭救（直调场景：摘要/决策等）
                 # ⇒ 文本里的工具形状块不是调用尝试 ⇒ 不动（防直调内容被误剥丢文）
-                if getattr(active.plugin, "enabled", True) and (
-                    getattr(request, "tools", None) or getattr(request, "tool_set", None)
-                ):
+                if getattr(active.plugin, "enabled", True) and _request_has_tools(request):
                     active.translate(resp)
             except Exception:
                 # 搭救失败绝不影响原响应
@@ -413,6 +506,9 @@ class ToolRescue:
         text = getattr(resp, "text_response", None) or ""
         if not text:
             return False
+        names = self._tool_names()
+        if names and not _has_any_candidate(text, names):
+            return False
         has_real = bool(getattr(resp, "tool_calls", None))
         calls, cleaned, changed = self._scan(text, has_real_calls=has_real)
         if changed:
@@ -430,6 +526,26 @@ class ToolRescue:
         self.plugin._note_rescued(calls)  # 反馈记录（默认关）
         return True
 
+    def _tool_names(self) -> set:
+        try:
+            tm = getattr(self.plugin.ctx, "tool_mgr", None)
+            ts = getattr(tm, "tool_set", None)
+            tools = getattr(ts, "tools", None) or []
+            if isinstance(tools, dict):
+                names = set(tools.keys())
+                names |= {getattr(t, "name", None) for t in tools.values()}
+                return names - {None}
+            return {getattr(t, "name", None) for t in tools} - {None}
+        except Exception:
+            return set()
+
+    @staticmethod
+    def _normalize_tool_name(name: str) -> str:
+        n = (name or "").strip()
+        if n.startswith("functions."):
+            n = n[len("functions."):]
+        return n
+
     # ───────────────────────────── 扫描识别 ─────────────────────────────
     def _scan(self, text: str, has_real_calls: bool):
         """返回 (calls, cleaned_text, changed)。calls 元素：{"name", "args"}。"""
@@ -441,7 +557,7 @@ class ToolRescue:
         _has_tool_markup = bool(
             _DSML_ANY.search(text) or _TOOL_DEBRIS.search(text)
             or re.search(r"<invoke\s+name=", text))
-        if self.plugin.rescue_dsml and _has_tool_markup:
+        if getattr(self.plugin, "rescue_dsml", True) and _has_tool_markup:
             for m in _DSML_INVOKE.finditer(text):
                 if _in_protected(spans, m.start(), m.end()):
                     continue
@@ -491,7 +607,7 @@ class ToolRescue:
 
 
         # 形态 C：纯 XML 化调用（ops_config 那种）
-        if self.plugin.rescue_xml_tooltag:
+        if getattr(self.plugin, "rescue_xml_tooltag", True):
             for m in _XML_TOOL.finditer(text):
                 if _in_protected(spans, m.start(), m.end()):
                     continue
@@ -506,6 +622,13 @@ class ToolRescue:
                 # 已注册工具的形状块：救不救都剥掉（救=已执行；没救=失败的调用尝试，
                 # 群里本来看不到，留在文本里只污染历史）
                 cuts.append((m.start(), m.end()))
+            # 转义形态 &lt;tool&gt;…&lt;/tool&gt;
+            self._scan_escaped_xml(text, spans, cuts, calls)
+            # 松散形态（残引号 / 缺外层闭合 / functions. 前缀；仅行首候选）
+            self._scan_loose_xml(text, spans, cuts, calls)
+
+        # 形态 D：Harmony 频道
+        self._scan_harmony(text, spans, cuts, calls)
 
         # 幂等去重（同轮同 工具+参数 只留一个）
         deduped = []
@@ -523,12 +646,152 @@ class ToolRescue:
 
         if not cuts and len(deduped) == len(calls):
             return deduped, text, False
+        # 合并重叠区间（多形态命中同一块时避免二次切割错位）
+        merged: list = []
+        for s, e in sorted(set(cuts)):
+            if merged and s <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+            else:
+                merged.append((s, e))
         cleaned = text
-        for s, e in sorted(set(cuts), reverse=True):
+        for s, e in reversed(merged):
             if _overlaps_protected(spans, s, e):
                 continue  # 病态嵌套：宁可留下，绝不误删 msg/围栏内容
             cleaned = cleaned[:s] + cleaned[e:]
         return deduped, cleaned, cleaned != text
+
+    def _scan_escaped_xml(self, text, spans, cuts, calls) -> None:
+        if "&lt;" not in text:
+            return
+        for m in _XML_TOOL_ESC.finditer(text):
+            if _in_protected(spans, m.start(), m.end()):
+                continue
+            name = m.group(1)
+            if not self._tool_known(name) or self._tag_known(name):
+                continue
+            raw = _unescape(m.group(0))
+            mm = _XML_TOOL.search(raw)
+            if not mm or mm.group("name") != name:
+                continue
+            args = self._parse_xml_params(mm.group("inner") or "", mm.group("attrs") or "")
+            if args is None:
+                continue
+            if self._eligible(name, args, text, m.start()):
+                calls.append({"name": name, "args": args})
+                cuts.append((m.start(), m.end()))
+
+    def _scan_loose_xml(self, text, spans, cuts, calls) -> None:
+        """残引号/缺外层闭合的已知工具 XML（只认行首候选，避免行内讲解误伤）。"""
+        if "<" not in text:
+            return
+        for m in _LOOSE_TOOL_HEAD.finditer(text):
+            raw_name = m.group("name")
+            name = self._normalize_tool_name(raw_name)
+            if not name or not self._tool_known(name) or self._tag_known(name):
+                continue
+            lead = len(m.group(0)) - len(m.group(0).lstrip(" \t"))
+            start = m.start() + lead
+            if _in_protected(spans, start, m.end()):
+                continue
+            if any(not (m.end() <= s or start >= e) for s, e in cuts):
+                continue
+            head_end = m.end()
+            close_re = re.compile(rf"</{re.escape(raw_name)}[^<>]*>")
+            cm = close_re.search(text, head_end)
+            if cm is not None:
+                close_start, close_end = cm.start(), cm.end()
+            else:
+                close_start = close_end = None
+            inner_end = close_start if close_start is not None else len(text)
+
+            params = {}
+            cur = head_end
+            last_end = None
+            while cur < inner_end:
+                ws = re.match(r"\s*", text[cur:inner_end])
+                nxt_pos = cur + (ws.end() if ws else 0)
+                pm = _LOOSE_PARAM.match(text, nxt_pos)
+                if pm is None or pm.end() > inner_end:
+                    break
+                params[pm.group(1)] = _jsonish(_unescape(pm.group(2)).strip())
+                last_end = pm.end()
+                cur = last_end
+                if len(params) >= 64:
+                    break
+
+            args = {}
+            attrs = m.group("attrs") or ""
+            if attrs:
+                for am in _XML_ATTR.finditer(attrs):
+                    val = am.group(2) if am.group(2) is not None else am.group(3) or ""
+                    args[am.group(1)] = _jsonish(_unescape(val))
+
+            if close_end is not None:
+                end_pos = close_end
+                inner = text[head_end:close_start]
+            else:
+                if last_end is None:
+                    continue
+                end_pos = last_end
+                inner = text[head_end:end_pos]
+
+            inner_stripped = (inner or "").strip()
+            if inner_stripped.startswith("{"):
+                try:
+                    obj = json.loads(_unescape(inner_stripped))
+                    if isinstance(obj, dict):
+                        args.update(obj)
+                except Exception:
+                    pass
+            elif params:
+                args.update(params)
+            elif not args:
+                continue
+            if close_end is None and not params and not args:
+                continue
+            if _overlaps_protected(spans, start, end_pos):
+                continue
+            if self._eligible(name, args, text, start):
+                calls.append({"name": name, "args": args})
+                cuts.append((start, end_pos))
+
+    def _scan_harmony(self, text, spans, cuts, calls) -> None:
+        """Harmony 频道工具调用：<|channel|>commentary to=functions.NAME … json {...}。"""
+        if "<|channel|>" not in text:
+            return
+        for m in _HARMONY_CHANNEL.finditer(text):
+            if _in_protected(spans, m.start(), m.end()):
+                continue
+            channel = (m.group(1) or "").lower()
+            raw_name = m.group(2)
+            nxt = _HARMONY_CHANNEL.search(text, m.end())
+            seg_end = nxt.start() if nxt else len(text)
+            if channel != "commentary" or not raw_name:
+                continue
+            name = self._normalize_tool_name(raw_name)
+            if not self._tool_known(name) or self._tag_known(name):
+                continue
+            seg = text[m.end():seg_end]
+            brace = seg.find("{")
+            if brace == -1:
+                continue
+            try:
+                obj, consumed = json.JSONDecoder().raw_decode(seg[brace:])
+            except Exception:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            end_pos = m.end() + brace + consumed
+            tail = _HARMONY_TAIL_TOKENS.match(text, end_pos)
+            if tail:
+                end_pos = tail.end()
+            if _overlaps_protected(spans, m.start(), end_pos):
+                continue
+            args = dict(obj)
+            if self._eligible(name, args, text, m.start()):
+                calls.append({"name": name, "args": args})
+            # 已知工具频道：救不救都剥掉（失败尝试留在历史只会喂养退化）
+            cuts.append((m.start(), end_pos))
 
     # ───────────────────────────── 判定与解析 ─────────────────────────────
     def _tool_known(self, name: str) -> bool:

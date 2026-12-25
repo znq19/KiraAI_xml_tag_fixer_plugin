@@ -438,24 +438,30 @@ def test_switches():
         "<msg><text>hi<" + chr(92) + "/msg></text></msg>")
     check("关闭反斜杠修复时不动", chr(92) + "/msg" in out, f"{out!r}")
 
-    # ---- 「处理 msg 外杂散内容」开关两侧（README 已知行为 #3）----
-    # 开启（默认）：msg 之外的散段包成消息发出
-    # 关闭（旧行为）：除末尾残段外丢弃 —— 开场白/中间话会消失
+    # ---- 「处理 msg 外杂散内容」开关两侧（1.7.0 新语义）----
+    # 开启：msg 之外的散段包成消息发出
+    # 关闭：不自动包消息；裸文本按 stray_text_policy 处理（默认 keep 原样保留）
     on = _mk({"strip_reasoning_block": True})
     off = _mk({"strip_reasoning_block": False})
+    old_off = _mk({"strip_reasoning_block": False, "fix_missing_msg": True})
 
     out = on.fix_xml("开场白<msg><text>hi</text></msg>")
     check("开启：开场白保留", "开场白" in out, f"{out!r}")
     out = off.fix_xml("开场白<msg><text>hi</text></msg>")
-    check("关闭：开场白被丢（旧行为）", "开场白" not in out, f"{out!r}")
+    check("关闭：开场白原样保留（不自动包消息）", "开场白" in out and "<msg>开场白" not in out,
+          f"{out!r}")
+    out = old_off.fix_xml("开场白<msg><text>hi</text></msg>")
+    check("关闭杂散+开启补msg：开场白被丢（1.6.0 旧行为）", "开场白" not in out, f"{out!r}")
 
     mid = "<msg><text>A</text></msg>中间话<msg><text>B</text></msg>"
     check("开启：msg 之间的话保留", "中间话" in on.fix_xml(mid), f"{on.fix_xml(mid)!r}")
-    check("关闭：msg 之间的话被丢", "中间话" not in off.fix_xml(mid), f"{off.fix_xml(mid)!r}")
+    check("关闭：msg 之间的话原样保留", "中间话" in off.fix_xml(mid), f"{off.fix_xml(mid)!r}")
+    check("关闭杂散+开启补msg：msg 之间的话被丢（1.6.0 旧行为）",
+          "中间话" not in old_off.fix_xml(mid), f"{old_off.fix_xml(mid)!r}")
 
     tail = "<msg><text>A</text></msg>尾巴"
     check("开启：末尾残段保留", "尾巴" in on.fix_xml(tail))
-    check("关闭：末尾残段仍会救回（旧行为如此）", "尾巴" in off.fix_xml(tail),
+    check("关闭：末尾残段原样保留（不自动包消息）", "尾巴" in off.fix_xml(tail),
           f"{off.fix_xml(tail)!r}")
 
     # 两侧都必须可解析（不能因为关开关就弄出坏结果）
