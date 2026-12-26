@@ -10,7 +10,7 @@
   D7 fix_record_split 语音单条 + @/回复归文字消息
   D8 只有语音时丢弃 @/回复（刻意取舍，不得改）
   D9 fallback_strip_tags 开=剥标签 / 关=逐字保真
-  D10 strip_reasoning_block 关=旧行为（msg 外散段丢弃）
+  D10 strip_reasoning_block 关=不自动包消息（裸文本按 stray_text_policy 保留/丢弃）
   D11 convert_text_at_to_tag 默认关
   D12 only_final_message 默认关
   D13 split_blank_line_messages 默认关

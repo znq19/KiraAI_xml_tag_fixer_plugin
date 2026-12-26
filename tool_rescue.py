@@ -70,7 +70,7 @@ _LOOSE_TOOL_HEAD = re.compile(
 # 参数标签：容忍名字后残引号 / 属性 / 闭合标签带属性（如 </text string="false">）
 _LOOSE_PARAM = re.compile(
     r"<([A-Za-z_][\w.-]*)[\"']?(?:\s[^<>]*)?>(.*?)</\1[^<>]*>", re.S)
-_LOOSE_CLOSE_QUOTE = re.compile(r"(<\/?[A-Za-z_][\w.-]*)[\"'](?=\s|>|/)")
+_WS_RE = re.compile(r"\s*")
 
 # 工具调用碎片（永远不可能是正文内容）：闭合符/标记，裸或实体转义形态。
 # 用于"只剥不执行"的兜底清理（比如模型退化刷出几百条 </invoke> 的 flood）。
@@ -92,6 +92,7 @@ _FENCE_REGION = re.compile(r"```.*?(?:```|\Z)", re.S)
 def _inline_code_spans(text: str) -> list:
     """行内代码（`...` / ``...``）保护区；未闭合的反引号不保护（与常见实现一致）。"""
     spans = []
+    failed: set = set()
     i, n = 0, len(text)
     while i < n:
         if text[i] != "`":
@@ -101,8 +102,12 @@ def _inline_code_spans(text: str) -> list:
         while j < n and text[j] == "`":
             j += 1
         ticks = text[i:j]
+        if ticks in failed:
+            i = j
+            continue
         end = text.find(ticks, j)
         if end == -1:
+            failed.add(ticks)
             i = j
             continue
         stop = end + len(ticks)
@@ -385,6 +390,27 @@ class ToolRescue:
         self._patched_cls = None
         self._installed = False
 
+    @staticmethod
+    def _weak_or_strong(obj):
+        """Return (weakref, strong) for a callable: weak when possible.
+
+        记录里只放弱引用：wrapper 闭包捕获了 original（绑定方法）→ client，
+        若记录强引用 wrapper/original，客户端就永远无法回收（多次 provider 重载
+        会累积旧 client）。weakref 拿不到的极少数对象才退回强引用。
+        """
+        try:
+            if getattr(obj, "__self__", None) is not None:
+                return weakref.WeakMethod(obj), None
+            return weakref.ref(obj), None
+        except TypeError:
+            return None, obj
+
+    def _rec_callable(self, rec, name):
+        ref = rec.get(name + "_wref")
+        if ref is not None:
+            return ref()
+        return rec.get(name)
+
     def _restore_wrapped_clients(self) -> None:
         """Restore wrappers we installed when they are still on top.
 
@@ -399,8 +425,10 @@ class ToolRescue:
             client = ref() if ref is not None else None
             if client is None:
                 continue
-            wrapper = rec.get("wrapper")
-            original = rec.get("original")
+            wrapper = self._rec_callable(rec, "wrapper")
+            original = self._rec_callable(rec, "original")
+            if wrapper is None or original is None:
+                continue
             try:
                 if getattr(client, "chat", None) is wrapper:
                     setattr(client, "chat", original)
@@ -490,11 +518,24 @@ class ToolRescue:
         except (AttributeError, TypeError):
             # 包装已生效；标记写不进去时由 wrapper 自身的 _WRAP_MARK 兜底识别。
             pass
-        self._wrapped_clients.append({
-            "client": weakref.ref(target),
-            "wrapper": chat_rescued,
-            "original": original,
-        })
+        try:
+            client_ref = weakref.ref(target)
+        except TypeError:
+            client_ref = None
+        if client_ref is not None:
+            wrapper_ref, wrapper_strong = self._weak_or_strong(chat_rescued)
+            original_ref, original_strong = self._weak_or_strong(original)
+            self._wrapped_clients.append({
+                "client": client_ref,
+                "wrapper_wref": wrapper_ref, "wrapper": wrapper_strong,
+                "original_wref": original_ref, "original": original_strong,
+            })
+            # 清理已回收客户端的残留记录（插件长期运行 / provider 反复重载时不累积）
+            if len(self._wrapped_clients) > 64:
+                self._wrapped_clients = [
+                    rec for rec in self._wrapped_clients
+                    if rec.get("client") is not None and rec["client"]() is not None
+                ]
         return client
 
     # ───────────────────────────── 翻译主入口 ─────────────────────────────
@@ -708,9 +749,9 @@ class ToolRescue:
             cur = head_end
             last_end = None
             while cur < inner_end:
-                ws = re.match(r"\s*", text[cur:inner_end])
-                nxt_pos = cur + (ws.end() if ws else 0)
-                pm = _LOOSE_PARAM.match(text, nxt_pos)
+                ws = _WS_RE.match(text, cur, inner_end)
+                nxt_pos = ws.end() if ws else cur
+                pm = _LOOSE_PARAM.match(text, nxt_pos, inner_end)
                 if pm is None or pm.end() > inner_end:
                     break
                 params[pm.group(1)] = _jsonish(_unescape(pm.group(2)).strip())

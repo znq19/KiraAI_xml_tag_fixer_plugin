@@ -3,7 +3,7 @@
 用法： python3 tests/test_fixer.py        （在插件目录下运行）
 
 核心思想：本插件的**最高不变量**是「fix_xml 的输出必须能被框架解析」。
-框架侧（core/message_manager.py:send_xml_messages）对整段文本只有一次
+框架侧（core/workflow/src/im/output_parser.py 的 XMLOutputParser.parse）对整段文本只有一次
 ET.fromstring("<root>"+xml+"</root>") 机会，一旦失败就
 `logger.error("Error parsing message")` 并 return []，**本轮一条消息都发不出去**。
 因此本套件把"输出可解析"当作硬断言，并额外检查「不得把合法输入弄坏」。

@@ -11,6 +11,7 @@ import pathlib
 import sys
 import tempfile
 import types
+import weakref
 import xml.etree.ElementTree as ET
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -405,6 +406,25 @@ pp._registered_msg_tags = {"text"}
 _fixed, _meta = pp.fix_xml_with_meta("<reasoning>想想</reasoning>顺便说一句")
 check("reasoning meta 只含裸文字", _meta == ["顺便说一句"], repr(_meta))
 
+# ── 6b3. 工具语法判定必须带尖括号；keep 不可解析混排段只转义裸文字 ──
+p_txt = plugin({"fix_missing_msg": True})
+p_txt._registered_msg_tags = {"text"}
+out = p_txt.fix_xml("我们在讨论 tool_calls 和 DSML 的区别")
+check("正文提及 tool_calls/DSML 仍正常补包（不误判工具语法）",
+      "<msg><text>我们在讨论 tool_calls 和 DSML 的区别</text></msg>" in out, repr(out))
+p_txt2 = plugin()
+p_txt2._registered_msg_tags = {"text"}
+check("正文提及 tool_calls 在默认 keep 下逐字节不变",
+      p_txt2.fix_xml("我们在讨论 tool_calls 和 DSML 的区别") == "我们在讨论 tool_calls 和 DSML 的区别")
+
+out = p_txt2.fix_xml('<reasoning>想</reasoning><read_media">\n<media_ids>["i48531d96"]</media_ids>')
+check("keep 不可解析混排段保留 reasoning 标签块",
+      "<reasoning>想</reasoning>" in out and parseable(out), repr(out))
+check("keep 混排段转义畸形裸文字", "&lt;read_media" in out, repr(out))
+out_d = plugin({"stray_text_policy": "drop"}).fix_xml(
+    '<reasoning>想</reasoning><read_media">\n<media_ids>["i48531d96"]</media_ids>')
+check("drop 不可解析混排段保留 reasoning 标签块", "<reasoning>想</reasoning>" in out_d, repr(out_d))
+
 # ── 6c. 不得触发框架自带的「XML 修复 LLM」（builtin kira-ai on_llm_response）──
 # 复刻 core/plugin/builtin_plugins/kira-ai/main.py 的触发判据：
 #   仅当 ET.fromstring(f"<root>{text}</root>") 抛 ParseError 时才会调 fast LLM 重写。
@@ -436,6 +456,81 @@ for label, raw in BUILTIN_CASES.items():
 for label in ("图2 残引号", "图3 缺闭合", "图1 Harmony", "未闭合 reasoning"):
     check(f"原文本会触发内置修复（对照）：{label}",
           would_trigger_builtin_repair(BUILTIN_CASES[label]), repr(BUILTIN_CASES[label][:60]))
+
+# ── 6d. 硬审计修复项回归 ──
+# D1 开启补 msg / 处理散段时，多块散段里的 root 标签仍留在 root
+for cfg in ({"fix_missing_msg": True}, {"strip_reasoning_block": True}):
+    pr = plugin(cfg)
+    pr._registered_msg_tags = {"text", "record"}
+    pr._registered_root_tags = {"ignore", "wake_extend"}
+    tag = "fixmsg" if cfg.get("fix_missing_msg") else "stray"
+    out = pr.fix_xml("<text>忘包文字</text>\n<ignore>user:1|duration:60</ignore>")
+    check(f"{tag}：末尾散段 root 标签留 root",
+          "<ignore>user:1|duration:60</ignore>" in out and "<msg><ignore" not in out, repr(out))
+    check(f"{tag}：散文字已包消息", "<msg><text>忘包文字</text></msg>" in out, repr(out))
+    out = pr.fix_xml("<msg>正文</msg>\n<ignore>a</ignore>\n<text>忘包</text>")
+    check(f"{tag}：夹在中间的 root 标签留 root",
+          out.count("<ignore>a</ignore>") == 1 and "<msg><ignore" not in out, repr(out))
+    out = pr.fix_xml("前缀<ignore>x</ignore>尾巴")
+    check(f"{tag}：混排段 root 留 root 且文字包消息",
+          "<ignore>x</ignore>" in out and "<msg><text>前缀</text></msg>" in out, repr(out))
+    out = pr.fix_xml("<ignore>a</ignore>\n<msg><text>B</text></msg>")
+    check(f"{tag}：非末尾散段 root 仍保留", "<ignore>a</ignore>" in out, repr(out))
+
+# D2 keep 下含非法控制字符的裸文本也保持整段可解析（P1：原样返回会拖垮整轮）
+pc = plugin()
+pc._registered_msg_tags = {"text"}
+check("keep 控制字符裸文本：输出可解析", parseable(pc.fix_xml("abc\x03def")), repr(pc.fix_xml("abc\x03def")))
+check("keep 控制字符裸文本：正文保留", "abc" in pc.fix_xml("abc\x03def") and "def" in pc.fix_xml("abc\x03def"))
+mixed_ctl = "abc\x03def <reasoning>想</reasoning>"
+out_ctl = pc.fix_xml(mixed_ctl)
+check("keep 控制字符 + 标签块：可解析且标签保留",
+      parseable(out_ctl) and "<reasoning>想</reasoning>" in out_ctl, repr(out_ctl))
+
+# D3 裸 [xxx] 标记文本：由 merge_marker_span_msgs 单独控制（默认开仍补包，可关）
+pm = plugin()
+pm._registered_msg_tags = {"text"}
+mk_out = pm.fix_xml("[3p]转发内容[/3p]")
+check("默认（merge_marker_span_msgs=开）裸 [xxx] 照旧补包",
+      "<msg" in mk_out and "[3p]" in mk_out, repr(mk_out))
+pm_off = plugin({"merge_marker_span_msgs": False})
+pm_off._registered_msg_tags = {"text"}
+check("关闭 merge_marker_span_msgs 后裸 [xxx] 不包",
+      "<msg" not in pm_off.fix_xml("[3p]转发内容[/3p]"), repr(pm_off.fix_xml("[3p]转发内容[/3p]")))
+# D4 1.7.0 迁移同步到 PluginManager 内存缓存（否则 WebUI 保存会回滚迁移）
+class _FakeMgr:
+    def __init__(self, cfg): self.plugin_configs = {"xml_tag_fixer": dict(cfg)}
+mgr = _FakeMgr({"enabled": True, "fix_missing_msg": True, "tool_tag_rescue": False})
+ctx_mgr = types.SimpleNamespace(plugin_mgr=mgr)
+import tempfile as _tf
+d_mig = _tf.mkdtemp(prefix="xmlfix_sync_")
+mig_path = os.path.join(d_mig, "xml_tag_fixer.json")
+json.dump({"enabled": True, "fix_missing_msg": True, "tool_tag_rescue": False}, open(mig_path, "w", encoding="utf-8"))
+pmig = XmlTagFixerPlugin(ctx_mgr, {"enabled": True, "fix_missing_msg": True, "tool_tag_rescue": False})
+pmig._resolve_config_path = staticmethod(lambda: pathlib.Path(mig_path)).__get__(pmig, type(pmig))
+pmig._run_config_migration()
+cache_cfg = mgr.plugin_configs["xml_tag_fixer"]
+check("迁移同步 plugin_configs：fix_missing_msg=false", cache_cfg.get("fix_missing_msg") is False, cache_cfg)
+check("迁移同步 plugin_configs：tool_tag_rescue=true", cache_cfg.get("tool_tag_rescue") is True, cache_cfg)
+check("迁移同步 plugin_configs：marker 已写入", cache_cfg.get("_migrated_v170_defaults") == "1.7.0", cache_cfg)
+check("迁移同步实例字段", pmig.fix_missing_msg is False and pmig.tool_tag_rescue is True)
+
+# D5 _wrapped_clients 用弱引用：被包装客户端可被 GC（不再累积旧 client）
+import gc as _gc
+pr_res = plugin()
+pr_res._registered_msg_tags = {"text"}
+pr_res.tool_tag_rescue = True
+from _xmlfix_v170_test.tool_rescue import ToolRescue as _TR
+_pr_tr = _TR(pr_res)
+class _C:
+    async def chat(self, req, **kw): return None
+_c = _C()
+_pr_tr._wrap_client(_c)
+_wr = weakref.ref(_c)
+del _c
+_gc.collect()
+check("被包装客户端可被 GC（弱引用记录）", _wr() is None, _wr())
+_pr_tr._wrapped_clients.clear()
 
 # ── 7. 无命中字节保真 ──
 for raw in ("<msg><text>你好</text></msg>",
