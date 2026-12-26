@@ -669,6 +669,8 @@ class XmlTagFixerPlugin(BasePlugin):
         旧实例被旧闭包滞留。改同一个函数对象的闭包单元对两边同时生效。
         """
         try:
+            if getattr(node, "__self__", None) is not None:
+                return False        # bound method 没法写 owner 属性，交给重建路径
             closure = getattr(node, "__closure__", None) or ()
             names = getattr(getattr(node, "__code__", None), "co_freevars", ()) or ()
             if not names or len(closure) != len(names):
@@ -691,9 +693,10 @@ class XmlTagFixerPlugin(BasePlugin):
                 try:
                     node._xtf_acc_owner = self
                 except Exception:
-                    pass
+                    return False    # owner 改不动 ⇒ 不算复活成功，让上层重建一层
             return changed
         except Exception:
+            logger.debug("[xml_tag_fixer] acc 旧包装层就地复活失败（改用重建）", exc_info=True)
             return False
 
     def _revive_dead_acc_layers(self, node, inst, acc_ref=None, depth: int = 0, seen=None):
@@ -1076,6 +1079,28 @@ class XmlTagFixerPlugin(BasePlugin):
                     inst._make_engine = original
             except Exception:
                 logger.debug("[xml_tag_fixer] acc 协同卸载跳过", exc_info=True)
+        if inst is not None:
+            # 已缓存代理的工厂层若就是本实例这一层，也还原掉：
+            # 停用/卸载后旧实例不再被自己的包装层（闭包 + __dict__）滞留。
+            try:
+                cache = getattr(inst, "_proxy_cache", None)
+                if isinstance(cache, dict):
+                    for p in list(cache.values()):
+                        try:
+                            f = getattr(p, "_engine_factory", None)
+                            if getattr(f, "_xtf_acc_owner", None) is not self:
+                                continue
+                            orig = getattr(f, "_xtf_acc_original", None)
+                            if orig is None:
+                                continue
+                            try:
+                                object.__setattr__(p, "_engine_factory", orig)
+                            except Exception:
+                                p._engine_factory = orig
+                        except Exception:
+                            continue
+            except Exception:
+                logger.debug("[xml_tag_fixer] acc 代理工厂还原跳过", exc_info=True)
         manager, original = self._qq_preview_instance, self._qq_preview_original
         if manager is not None and original is not None:
             try:
@@ -2821,6 +2846,8 @@ class XmlTagFixerPlugin(BasePlugin):
                 else:
                     # 没缓存（新会话 / 被淘汰）：不能沿用上一次请求的 tag_set
                     self._live_tag_set = None
+            else:
+                self._live_tag_set = None       # 事件没有 sid：同样不沿用
         except Exception:
             pass
         self._try_attach_stream_peers()

@@ -320,6 +320,23 @@ check("失效旧层被剥离（不叠加残留）", depth12 == 1, depth12)
 check("acc 实例工厂也只保留一层", getattr(acc12._make_engine, "_xtf_acc_owner", None) is p_new
       and getattr(getattr(acc12._make_engine, "_xtf_acc_original", None), "_xtf_acc_owner", None) is None)
 
+# ============================================================
+# 13) terminate（停用/卸载）：本实例装的缓存代理工厂一并还原
+# ============================================================
+acc13 = FakeAcc()
+ctx13 = Ctx(acc13)
+p13 = main_mod.XmlTagFixerPlugin(ctx13, {"enabled": True})
+p13._try_attach_acc()
+proxy13 = types.SimpleNamespace(_engine_factory=acc13._make_engine)
+acc13._proxy_cache = {("p", "m"): proxy13}
+p13._patch_cached_acc_proxies(acc13)
+check("13 补挂后代理工厂属本实例", getattr(proxy13._engine_factory, "_xtf_acc_owner", None) is p13,
+      getattr(proxy13._engine_factory, "_xtf_acc_owner", None))
+asyncio.run(p13.terminate())
+check("13 terminate 后代理工厂已还原（不被旧实例闭包持有）",
+      getattr(proxy13._engine_factory, "_xtf_acc_owner", None) is None,
+      getattr(proxy13._engine_factory, "_xtf_acc_owner", None))
+
 print("=" * 76)
 print(f"断言：通过 {len(PASS)}，失败 {len(FAIL)}")
 for name in FAIL:
