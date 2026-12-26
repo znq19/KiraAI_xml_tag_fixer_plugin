@@ -529,6 +529,52 @@ def test_wraps_copied_marks_and_prune():
     r2.uninstall()
     ProviderManager.get_model_client = base
 
+    # 9.12 同一个死层被「兄弟闭包」各引用一次：两处都要跳过去（seen 不能跨分支共享）
+    def dead_patch(orig):
+        def patched_get_model_client(p_self, *a, **k):
+            return orig(p_self, *a, **k)
+        patched_get_model_client._xtf_rescue_original = orig
+        patched_get_model_client._xtf_rescue_owner = None      # 已卸载 → 死层
+        return patched_get_model_client
+
+    def make_guard(original, owner):
+        def impl(self, *a, **k):
+            return original(self, *a, **k)
+        def swrapper(*a, **k):
+            try:
+                return impl(*a, **k)
+            except Exception:
+                return original(*a, **k)
+        swrapper.__wrapped__ = original
+        swrapper.__kira_accel__ = True
+        swrapper.__kira_accel_original__ = original
+        swrapper.__kira_accel_owner__ = owner
+        return swrapper, impl
+
+    def cell_of(fn, name):
+        return fn.__closure__[fn.__code__.co_freevars.index(name)]
+
+    dead = dead_patch(base)
+    live_owner = types.SimpleNamespace(_terminated=False)
+    guard, impl = make_guard(dead, live_owner)
+    plug9b, r9b = mk()
+    r9b._splice_dead_layers(guard)
+    check("9.12 guard 闭包 original 已跳死层", cell_of(guard, "original").cell_contents is base)
+    check("9.13 impl 闭包 original 也已跳死层（seen 不跨分支）",
+          cell_of(impl, "original").cell_contents is base,
+          cell_of(impl, "original").cell_contents)
+    check("9.14 属性 __kira_accel_original__ 同步", guard.__kira_accel_original__ is base)
+
+    # 9.15 owner 缺失（owner_token=None）的加速器 guard 不判死
+    guard_none, _ = make_guard(base, None)
+    check("9.15 owner 缺失的 guard 不判死", r9b._dead_layer_inner(guard_none) is None)
+    # 9.16 干净链 force 清理不应报告 changed
+    plug9c, r9c = mk()
+    r9c.install()
+    check("9.16 干净链 force prune 返回 False", r9c.prune_dead_acc_guard(force=True) is False)
+    r9c.uninstall()
+    ProviderManager.get_model_client = base
+
 
 def main():
     test_forms()

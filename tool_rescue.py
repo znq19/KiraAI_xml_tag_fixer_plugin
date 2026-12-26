@@ -458,7 +458,9 @@ class ToolRescue:
                 return None
             if getattr(fn, "__kira_accel__", False):
                 owner = getattr(fn, "__kira_accel_owner__", None)
-                if owner is None or getattr(owner, "_terminated", False):
+                # 只有「能确认 owner 已终止」才算死层：owner 缺失（第三方用
+                # owner_token=None 装的 guard）不判死，避免误跳别人的活跃层。
+                if owner is not None and getattr(owner, "_terminated", False):
                     return (getattr(fn, "__kira_accel_original__", None)
                             or getattr(fn, "__wrapped__", None))
         except Exception:
@@ -472,6 +474,10 @@ class ToolRescue:
         uninstall 因为「当前不是自己装的」而拒绝还原）。那些层对已终止实例是
         透传（行为等价），但会滞留旧实例并让链越叠越长。这里沿闭包把指向死层的
         引用改成指向其内层 —— 同一个函数对象被谁捕获都生效，不改行为。
+
+        `seen` 是**当前递归路径**（退出时移除）：同一个死层可能被兄弟闭包
+        （如 guard 的 `impl.original` 与 `swrapper.original`）各引用一次，
+        共享的全局 seen 会让第二处被漏掉。
         """
         if fn is None or depth > 8:
             return fn
@@ -480,45 +486,66 @@ class ToolRescue:
         if id(fn) in seen:
             return fn
         seen.add(id(fn))
-        inner = self._dead_layer_inner(fn)
-        if inner is not None and inner is not fn:
-            return self._splice_dead_layers(inner, depth + 1, seen)
-        closure = getattr(fn, "__closure__", None)
-        if not closure:
-            return fn
-        for cell in closure:
-            try:
-                val = cell.cell_contents
-            except ValueError:
-                continue
-            if not callable(val):
-                continue
-            if not (hasattr(val, "__code__") or hasattr(val, "__closure__")):
-                continue
-            new = self._splice_dead_layers(val, depth + 1, seen)
-            if new is not val:
+        try:
+            inner = self._dead_layer_inner(fn)
+            if inner is not None and inner is not fn:
+                return self._splice_dead_layers(inner, depth + 1, seen)
+            closure = getattr(fn, "__closure__", None)
+            if not closure:
+                return fn
+            for cell in closure:
                 try:
-                    cell.cell_contents = new
-                except Exception:
+                    val = cell.cell_contents
+                except ValueError:
                     continue
-                for attr in ("_xtf_rescue_original", "__kira_accel_original__", "__wrapped__"):
+                if not callable(val):
+                    continue
+                if not (hasattr(val, "__code__") or hasattr(val, "__closure__")):
+                    continue
+                new = self._splice_dead_layers(val, depth + 1, seen)
+                if new is not val:
                     try:
-                        if getattr(fn, attr, None) is val:
-                            setattr(fn, attr, new)
+                        cell.cell_contents = new
                     except Exception:
-                        pass
-        return fn
+                        continue
+                    for attr in ("_xtf_rescue_original", "__kira_accel_original__", "__wrapped__"):
+                        try:
+                            if getattr(fn, attr, None) is val:
+                                setattr(fn, attr, new)
+                        except Exception:
+                            pass
+            # 闭包 cell 可能是共享的（同一外层函数里多个闭包共用同一个 cell）：
+            # 若死层已由兄弟闭包先跳过，这里 val 已不是死层、属性却还指着死层
+            # → 单独把属性也修掉。
+            for attr in ("_xtf_rescue_original", "__kira_accel_original__", "__wrapped__"):
+                try:
+                    cur = getattr(fn, attr, None)
+                    if cur is None or cur is fn or not callable(cur):
+                        continue
+                    inner = self._dead_layer_inner(cur)
+                    if inner is None or inner is cur:
+                        continue
+                    fixed = self._splice_dead_layers(inner, depth + 1, seen)
+                    if fixed is not fn:
+                        setattr(fn, attr, fixed)
+                except Exception:
+                    pass
+            return fn
+        finally:
+            seen.discard(id(fn))
 
-    def _splice_attr_refs(self, fn, depth: int = 0, seen=None) -> None:
+    def _splice_attr_refs(self, fn, depth: int = 0, seen=None) -> bool:
         """链上包装函数的属性（_xtf_rescue_original / __kira_accel_original__ /
-        __wrapped__）若还指着已终止旧层，同样跳到它的内层（与闭包一致）。"""
+        __wrapped__）若还指着已终止旧层，同样跳到它的内层（与闭包一致）。
+        返回是否真的改动过任何引用。"""
         if fn is None or depth > 8:
-            return
+            return False
         if seen is None:
             seen = set()
         if id(fn) in seen:
-            return
+            return False
         seen.add(id(fn))
+        changed = False
         for attr in ("_xtf_rescue_original", "__kira_accel_original__", "__wrapped__"):
             val = getattr(fn, attr, None)
             if val is None or not callable(val):
@@ -527,26 +554,60 @@ class ToolRescue:
             if new is not val:
                 try:
                     setattr(fn, attr, new)
+                    changed = True
                 except Exception:
                     pass
                 val = new
-            self._splice_attr_refs(val, depth + 1, seen)
+            if self._splice_attr_refs(val, depth + 1, seen):
+                changed = True
+        return changed
+
+    def _closure_has_dead(self, fn, depth: int = 0, seen=None) -> bool:
+        """浅查闭包（最多 depth 3）里有没有死层引用（不修改任何东西）。"""
+        if fn is None or depth > 3:
+            return False
+        closure = getattr(fn, "__closure__", None)
+        if not closure:
+            return False
+        if seen is None:
+            seen = set()
+        for cell in closure:
+            try:
+                val = cell.cell_contents
+            except ValueError:
+                continue
+            if not callable(val):
+                continue
+            if self._dead_layer_inner(val) is not None:
+                return True
+            if (hasattr(val, "__code__") or hasattr(val, "__closure__")) \
+                    and id(val) not in seen:
+                seen.add(id(val))
+                if self._closure_has_dead(val, depth + 1, seen):
+                    return True
+        return False
 
     def _fast_has_dead_layer(self):
-        """快检：属性链 / 本补丁闭包里有没有死层（常态几微秒）。"""
+        """快检：属性链 + 闭包里有死层吗（常态几微秒）。"""
         try:
             from core.provider.provider_manager import ProviderManager as _PM
             top0 = getattr(_PM, "get_model_client", None)
             if top0 is None:
                 return False
-            cur0, seen0 = top0, set()
-            while cur0 is not None and id(cur0) not in seen0 and len(seen0) < 12:
+            queue, seen0 = [top0], set()
+            while queue and len(seen0) < 16:
+                cur0 = queue.pop(0)
+                if id(cur0) in seen0:
+                    continue
                 seen0.add(id(cur0))
                 if self._dead_layer_inner(cur0) is not None:
                     return True
-                cur0 = (getattr(cur0, "_xtf_rescue_original", None)
-                        or getattr(cur0, "__kira_accel_original__", None)
-                        or getattr(cur0, "__wrapped__", None))
+                if self._closure_has_dead(cur0, 0, {id(cur0)}):
+                    return True
+                for attr in ("_xtf_rescue_original", "__kira_accel_original__", "__wrapped__"):
+                    nxt = getattr(cur0, attr, None)
+                    if nxt is not None and id(nxt) not in seen0:
+                        queue.append(nxt)
             pf0 = self._patch_func
             cl0 = getattr(pf0, "__closure__", None) if pf0 is not None else None
             code0 = getattr(pf0, "__code__", None) if pf0 is not None else None
@@ -608,8 +669,7 @@ class ToolRescue:
                     ProviderManager.get_model_client = new_top
                     changed = True
                 top = new_top
-                self._splice_attr_refs(top)   # 属性里的死引用也一并跳过
-                if getattr(top, "_xtf_rescue_original", None) is not None:
+                if self._splice_attr_refs(top):   # 属性里的死引用也一并跳过
                     changed = True
                 # 加速器 guard 是 functools.wraps 包出来的：它把本插件补丁的
                 # `_xtf_rescue_*` 属性整份复制走了（指向旧 rescue / 旧实例）。

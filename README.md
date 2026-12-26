@@ -79,7 +79,7 @@
   - **noop 捷径加护栏**：输入本身不可解析时不走「字节保真」捷径（`str.strip()` 会吃掉 `\x0b`/`\x0c` 导致漏判）。
   - **不可弱引用的客户端也记账**：`__slots__` 无 `__weakref__` 的客户端卸载后不再残留包装。
   - `text_at_exclude_domains` 显式清空被尊重（不再偷偷回退默认表）；`KiraMessageBatchEvent` 导入加兜底（仅作类型标注）。
-- **测试**：新增 `tests/test_v170.py` 213 项 + `tests/test_property.py`（固定种子随机畸形输入 5 配置 × 3000 例，断言「输出永远可解析 / 顶层 root 标签不被包进 `<msg>` / 已有 `<msg>` 不被整轮弄没 / 不抛异常」，实测 0 违例）；原有 9 套更新并全绿（合计 844 条断言 + 17 场景）；v3.5.4 真实 `PluginManager` 加载/重载/终止、acc 真实代理组合、多插件同进程实机矩阵（123 项）、迁移与 WebUI 保存回滚、真实 `ToolExecutor` 端到端搭救均通过；5 万条真实语料差分 **0 不可解析 / 0 异常**。
+- **测试**：新增 `tests/test_v170.py` 213 项 + `tests/test_property.py`（固定种子随机畸形输入 5 配置 × 3000 例，断言「输出永远可解析 / 顶层 root 标签不被包进 `<msg>` / 已有 `<msg>` 不被整轮弄没 / 不抛异常」，实测 0 违例）；原有 9 套更新并全绿（合计 849 条断言 + 17 场景）；v3.5.4 真实 `PluginManager` 加载/重载/终止、acc 真实代理组合、多插件同进程实机矩阵（123 项）、迁移与 WebUI 保存回滚、真实 `ToolExecutor` 端到端搭救均通过；5 万条真实语料差分 **0 不可解析 / 0 异常**。
 - 市场 `subagent` 插件会把子代理结果广播到 `ON_LLM_RESPONSE`（带 `is_subagent_stub` 标记），本插件按其约定跳过、不改写子代理正文。
 - 已知边界：直接调用 `chat_stream` 的第三方插件/框架 `run_stream` 路径不在搭救范围（IM 主链路、acc 抢发、框架内置子代理的 `chat` 路径均覆盖；webchat 管理会话的子代理走 `chat_stream`，不搭救但不受影响）。若同时启用 `kira-ai-plugin-multi-decision`，其 `SYS_HIGH` 的 `wrap_plain_reply` 会先于本插件把无 `<msg>` 文本包成消息——本插件不与其争抢（见兼容说明）。
 
