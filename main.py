@@ -316,6 +316,10 @@ class XmlTagFixerPlugin(BasePlugin):
             self.stray_text_policy = "keep"
         self._terminated = False
         self._tag_cache: dict = {}
+        #: 当前请求的 TagSet 活引用（弱引用）。有些插件（如 gamehub 的动态 root 标签）
+        #: 在本插件 MEDIUM 钩子**之后**才把标签注册进请求级 tag_set，快照会漏；
+        #: 保留引用即可在响应时实时查询，避免把已注册标签误判成未注册。
+        self._live_tag_set = None
         # @on.llm_request 缓存的已注册标签名（区分 msg 级 / root 级），
         # 用于杂散内容按身份分流：已注册标签内容绝不转义，未注册标签内部整体转义。
         # 初始值填入框架内置标签：即使缓存尚未刷新（异常/首次），内置功能标签也受保护
@@ -655,6 +659,50 @@ class XmlTagFixerPlugin(BasePlugin):
                              exc_info=True)
 
     @staticmethod
+    def _strip_dead_acc_layers(factory):
+        """剥掉工厂链头部「属于已 terminate 旧实例」的本插件层。
+
+        模块重载后旧闭包所在模块的全局活跃引用已清空，那一层永远拿不到活跃实例；
+        留着它会让补挂逻辑误判「链上已有本插件层」而跳过 ⇒ 已缓存代理的抢发清理
+        与 on_complete 搭救静默失效（热重载/热更新后必然踩到）。
+        """
+        seen = set()
+        cur = factory
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            owner = getattr(cur, "_xtf_acc_owner", None)
+            if owner is None or not getattr(owner, "_terminated", False):
+                break
+            inner = getattr(cur, "_xtf_acc_original", None)
+            if inner is None or inner is cur:
+                break
+            cur = inner
+        return cur
+
+    @staticmethod
+    def _live_plugin_from_acc(acc, fallback):
+        """从 acc 实例当前的 `_make_engine` 链上找活跃插件实例。
+
+        旧模块遗留的闭包看不到新模块的全局引用，通过 acc 实例兜底，
+        让旧闭包也能把协同工作转交给新实例（热重载后不失效）。
+        """
+        try:
+            cur = getattr(acc, "_make_engine", None)
+        except Exception:
+            return fallback
+        seen = set()
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            owner = getattr(cur, "_xtf_acc_owner", None)
+            if owner is not None and not getattr(owner, "_terminated", False):
+                return owner
+            nxt = getattr(cur, "_xtf_acc_original", None)
+            if nxt is None or nxt is cur:
+                break
+            cur = nxt
+        return fallback
+
+    @staticmethod
     def _acc_factory_chain_has_xtf(fn, depth: int = 0, seen=None) -> bool:
         """探测 acc 引擎工厂链里是否已有本插件的包装层（含旧实例）。"""
         if fn is None or depth > 8:
@@ -673,11 +721,16 @@ class XmlTagFixerPlugin(BasePlugin):
                     return True
         return False
 
-    def _build_acc_engine_factory(self, base):
+    def _build_acc_engine_factory(self, base, acc=None):
         """构建 acc 引擎工厂包装；闭包按当前活跃实例分派（热重载后自动跟随）。"""
+        acc_ref = acc if acc is not None else getattr(base, "__self__", None)
+
         def make_engine(request=None):
             engine = base(request)
             plugin = _get_active_plugin(self)
+            if plugin is self and getattr(plugin, "_terminated", False):
+                # 本闭包来自已重载的旧模块：转交给 acc 上当前的活跃实例
+                plugin = XmlTagFixerPlugin._live_plugin_from_acc(acc_ref, plugin)
             if plugin is None or not getattr(plugin, "enabled", False) \
                     or getattr(plugin, "_terminated", False):
                 return engine
@@ -709,11 +762,12 @@ class XmlTagFixerPlugin(BasePlugin):
                 cur = getattr(proxy, "_engine_factory", None)
                 if not callable(cur):
                     continue
+                cur = self._strip_dead_acc_layers(cur)   # 先剥重载后失效的旧层
                 if getattr(cur, "_xtf_acc_owner", None) is self:
                     continue
                 if self._acc_factory_chain_has_xtf(cur):
                     continue
-                new_factory = self._build_acc_engine_factory(cur)
+                new_factory = self._build_acc_engine_factory(cur, inst)
                 try:
                     object.__setattr__(proxy, "_engine_factory", new_factory)
                 except Exception:
@@ -754,8 +808,9 @@ class XmlTagFixerPlugin(BasePlugin):
             if patched:
                 logger.info(f"[xml_tag_fixer] 已补挂 {patched} 个 acc 缓存代理的协同层")
             return
+        current = self._strip_dead_acc_layers(current)   # 剥掉旧实例留下的失效层
         original = getattr(current, "_xtf_acc_original", current)
-        make_engine = self._build_acc_engine_factory(original)
+        make_engine = self._build_acc_engine_factory(original, inst)
         inst._make_engine = make_engine
         self._acc_instance = inst
         self._acc_original_make_engine = original
@@ -766,10 +821,13 @@ class XmlTagFixerPlugin(BasePlugin):
     def _instrument_acc_engine(self, engine, request):
         if getattr(engine, "_xtf_acc_instrumented", False):
             return
+        acc_ref = self._acc_instance
         original_emit = getattr(engine, "emit", None)
         if callable(original_emit):
             async def emit_clean(seg):
                 plugin = _get_active_plugin(self)
+                if plugin is self and getattr(plugin, "_terminated", False):
+                    plugin = XmlTagFixerPlugin._live_plugin_from_acc(acc_ref, plugin)
                 if plugin is None or not getattr(plugin, "enabled", False) \
                         or getattr(plugin, "_terminated", False):
                     return await original_emit(seg)
@@ -789,6 +847,8 @@ class XmlTagFixerPlugin(BasePlugin):
 
         def complete(resp):
             plugin = _get_active_plugin(self)
+            if plugin is self and getattr(plugin, "_terminated", False):
+                plugin = XmlTagFixerPlugin._live_plugin_from_acc(acc_ref, plugin)
             active = (plugin is not None and getattr(plugin, "enabled", False)
                       and not getattr(plugin, "_terminated", False))
             try:
@@ -994,7 +1054,11 @@ class XmlTagFixerPlugin(BasePlugin):
             sid = getattr(event, "sid", None) if event is not None else None
             if sid is not None:
                 try:
-                    self._tag_cache[str(sid)] = (set(msg_tags), set(root_tags))
+                    try:
+                        ts_ref = weakref.ref(tag_set) if tag_set is not None else None
+                    except TypeError:
+                        ts_ref = tag_set
+                    self._tag_cache[str(sid)] = (set(msg_tags), set(root_tags), ts_ref)
                     if len(self._tag_cache) > 128:
                         for k in list(self._tag_cache)[:64]:
                             self._tag_cache.pop(k, None)
@@ -1443,10 +1507,26 @@ class XmlTagFixerPlugin(BasePlugin):
         #   （框架 ET 解析失败 ⇒ 本轮 0 条消息）。无有效内容时按旧语义丢弃。
         return out
 
+    def _resolved_tag_set(self):
+        """把 _live_tag_set（可能是弱引用对象或可调用）解析成 TagSet 或 None。"""
+        ts = self._live_tag_set
+        return ts() if callable(ts) else ts
+
     def _is_root_tag(self, name: str) -> bool:
-        """是否已注册的 root 级标签。缓存为空（还没跑过 ON_LLM_REQUEST）时实时查全局表。"""
+        """是否已注册的 root 级标签。
+
+        三级查询：本请求快照 → 本请求 tag_set 活引用（覆盖 MEDIUM 之后才注册的
+        动态标签，如 gamehub 的 `play_*`）→ 全局 tag_registry 兜底。
+        """
         if name in self._registered_root_tags:
             return True
+        ts = self._resolved_tag_set()
+        if ts is not None:
+            try:
+                if ts.get_root(name=name) is not None:
+                    return True
+            except Exception:
+                pass
         reg = _get_tag_registry()
         if reg is None:
             return False
@@ -1459,6 +1539,14 @@ class XmlTagFixerPlugin(BasePlugin):
         """是否已注册的 msg 级标签（或 no_wrap 名单成员）。同样带全局表兜底。"""
         if name in self._registered_msg_tags or name in self.no_wrap_tags:
             return True
+        ts = self._resolved_tag_set()
+        if ts is not None:
+            try:
+                t = ts.get(name)
+                if t is not None and getattr(t, "parent", None) is not None:
+                    return True
+            except Exception:
+                pass
         reg = _get_tag_registry()
         if reg is None:
             return False
@@ -2615,6 +2703,8 @@ class XmlTagFixerPlugin(BasePlugin):
                 if cached:
                     self._registered_msg_tags = set(cached[0])
                     self._registered_root_tags = set(cached[1])
+                    ref = cached[2] if len(cached) > 2 else None
+                    self._live_tag_set = ref() if callable(ref) else ref
         except Exception:
             pass
         self._try_attach_stream_peers()

@@ -726,6 +726,36 @@ async def _null_probe():
 
 check("agent_session=None 的主事件仍正常修复", "&amp;" in asyncio.run(_null_probe()), asyncio.run(_null_probe()))
 
+# ── 6c11. 请求级 tag_set 活引用（晚于本插件注册的动态标签不再被误判）──
+class _FakeTag:
+    def __init__(self, name, parent): self.name, self.parent = name, parent
+
+class _FakeTagSet:
+    def __init__(self, tags, roots): self._t, self._r = tags, roots
+    def get(self, name):
+        for t in self._t + self._r:
+            if t.name == name: return t
+    def get_root(self, name):
+        for t in self._r:
+            if t.name == name: return t
+
+pl = plugin({"fix_missing_msg": True})
+pl._registered_msg_tags = {"text"}
+pl._registered_root_tags = set()
+raw11 = "<msg><text>hi</text></msg>\n<play_abc>ok</play_abc>"
+pl._live_tag_set = None
+check("无活引用时动态 root 标签走未注册透传（不新增消息）",
+      pl.fix_xml(raw11) == raw11, repr(pl.fix_xml(raw11)))
+pl._live_tag_set = _FakeTagSet([_FakeTag("text", "msg")], [_FakeTag("play_abc", None)])
+check("有活引用时动态 root 标签被识别为 root", pl._is_root_tag("play_abc") is True)
+check("动态 root 标签在 fix_missing_msg=true 下仍留 root",
+      pl.fix_xml(raw11) == raw11 and "<msg><play_abc>" not in pl.fix_xml(raw11), repr(pl.fix_xml(raw11)))
+check("msg 级动态标签也能被识别",
+      _FakeTagSet([_FakeTag("dyn", "msg")], []).get("dyn") is not None
+      and (setattr(pl, "_live_tag_set", _FakeTagSet([_FakeTag("dyn", "msg")], [])),
+           pl._is_msg_tag("dyn"))[1] is True)
+pl._live_tag_set = None
+
 # ── 6d. 硬审计修复项回归 ──
 # D1 开启补 msg / 处理散段时，多块散段里的 root 标签仍留在 root
 for cfg in ({"fix_missing_msg": True}, {"strip_reasoning_block": True}):
