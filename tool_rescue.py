@@ -374,6 +374,7 @@ class ToolRescue:
     def __init__(self, plugin):
         self.plugin = plugin
         self._patched_cls = None
+        self._patch_func = None
         self._installed = False
         self._terminated = False
         self._wrapped_clients: list[dict[str, Any]] = []
@@ -400,6 +401,7 @@ class ToolRescue:
             except Exception:
                 pass
             self._patched_cls = ProviderManager
+            self._patch_func = current
             self._installed = True
             logger.info("[xml_tag_fixer] 工具搭救接管点已存在，本次实例认领并接管分派")
             return True
@@ -424,6 +426,7 @@ class ToolRescue:
         ProviderManager.get_model_client = patched_get_model_client
         _ACTIVE_RESCUE = self
         self._patched_cls = ProviderManager
+        self._patch_func = patched_get_model_client
         self._installed = True
         logger.info("[xml_tag_fixer] 工具调用搭救已接管（ProviderManager.get_model_client → chat 翻译层）")
         return True
@@ -446,6 +449,16 @@ class ToolRescue:
                     logger.info("[xml_tag_fixer] 工具搭救已卸载还原")
                 except Exception:
                     logger.exception("[xml_tag_fixer] 工具搭救卸载还原失败")
+            # 旧补丁函数可能仍被别的插件（如加速器的 PatchHandle）持有：
+            # 把它的 owner 指针放开，避免热重载后旧插件实例（连同旧 rescue）
+            # 被它一直滞留。
+            try:
+                pf = getattr(self, "_patch_func", None)
+                for cand in (current, pf):
+                    if cand is not None and getattr(cand, "_xtf_rescue_owner", None) is self:
+                        setattr(cand, "_xtf_rescue_owner", None)
+            except Exception:
+                logger.debug("[xml_tag_fixer] 清理旧补丁 owner 失败（忽略）", exc_info=True)
         self._restore_wrapped_clients()
         self._patched_cls = None
         self._installed = False

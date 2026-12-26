@@ -271,6 +271,31 @@ check("acc 热停用后回原 emit", asyncio.run(engine.emit(seg2)) is True and 
 
 
 # ============================================================
+# 11b) 就地复活：旧实例包装层不改函数对象、不叠新层
+# ============================================================
+class _Base12:
+    def __call__(self, request=None):
+        return FakeEngine(None)
+
+acc12b = FakeAcc()
+ctx12b = Ctx(acc12b)
+p_old12 = main_mod.XmlTagFixerPlugin(ctx12b, {"enabled": True})
+base12 = lambda request=None: "ENGINE"   # noqa: E731
+f_old12 = p_old12._build_acc_engine_factory(base12, acc12b)
+p_old12._terminated = True               # 模拟 terminate（旧实例已死）
+p_new12 = main_mod.XmlTagFixerPlugin(ctx12b, {"enabled": True})
+same12 = p_new12._revive_dead_acc_layers(f_old12, p_new12, acc12b)
+check("就地复活：返回同一个函数对象（不叠新层）", same12 is f_old12, (same12, f_old12))
+check("就地复活：owner 改为活跃实例", getattr(f_old12, "_xtf_acc_owner", None) is p_new12,
+      getattr(f_old12, "_xtf_acc_owner", None))
+_names12 = list(getattr(f_old12, "__code__", None).co_freevars) if getattr(f_old12, "__code__", None) else []
+_cells12 = dict(zip(_names12, f_old12.__closure__ or ()))
+check("就地复活：闭包里的 self 指向新实例",
+      "self" in _cells12 and _cells12["self"].cell_contents is p_new12,
+      [nm for nm in _names12])
+check("就地复活：新实例不再被当作已终止", getattr(p_new12, "_terminated", False) is False)
+
+# ============================================================
 # 12) 热重载后：acc 缓存代理上的失效旧层必须被新实例接管
 # ============================================================
 acc12 = FakeAcc()

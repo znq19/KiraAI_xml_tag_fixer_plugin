@@ -583,6 +583,7 @@ class XmlTagFixerPlugin(BasePlugin):
     async def terminate(self):
         global _ACTIVE_PLUGIN_REF
         self._terminated = True
+        self._live_tag_set = None
         if _ACTIVE_PLUGIN_REF is not None and _ACTIVE_PLUGIN_REF() is self:
             _ACTIVE_PLUGIN_REF = None
         self._detach_stream_peers()
@@ -658,26 +659,82 @@ class XmlTagFixerPlugin(BasePlugin):
                 logger.debug(f"[xml_tag_fixer] 流式协同挂接跳过: {attach.__name__}",
                              exc_info=True)
 
-    @staticmethod
-    def _strip_dead_acc_layers(factory):
-        """剥掉工厂链头部「属于已 terminate 旧实例」的本插件层。
+    def _try_revive_acc_wrapper(self, node, acc_ref=None) -> bool:
+        """把「已终止旧实例」留下的本插件 acc 包装层就地复活：把闭包里的插件
+        实例（自由变量 `self`）改指当前活跃实例。成功返回 True。
 
-        模块重载后旧闭包所在模块的全局活跃引用已清空，那一层永远拿不到活跃实例；
-        留着它会让补挂逻辑误判「链上已有本插件层」而跳过 ⇒ 已缓存代理的抢发清理
-        与 on_complete 搭救静默失效（热重载/热更新后必然踩到）。
+        为什么必须就地改闭包：本插件的包装函数可能被别的插件（输出改写器）
+        的闭包提前捕获，或记录在它自己的属性里；只改父节点属性影响不到
+        已经捕获的行为，而在别人外层再叠一层又会让每次重载多一层、
+        旧实例被旧闭包滞留。改同一个函数对象的闭包单元对两边同时生效。
         """
-        seen = set()
-        cur = factory
-        while cur is not None and id(cur) not in seen:
-            seen.add(id(cur))
-            owner = getattr(cur, "_xtf_acc_owner", None)
-            if owner is None or not getattr(owner, "_terminated", False):
-                break
-            inner = getattr(cur, "_xtf_acc_original", None)
-            if inner is None or inner is cur:
-                break
-            cur = inner
-        return cur
+        try:
+            closure = getattr(node, "__closure__", None) or ()
+            names = getattr(getattr(node, "__code__", None), "co_freevars", ()) or ()
+            if not names or len(closure) != len(names):
+                return False
+            changed = False
+            for nm, cell in zip(names, closure):
+                try:
+                    cur = cell.cell_contents
+                except ValueError:
+                    continue
+                if nm == "self":
+                    if getattr(cur, "_terminated", False):
+                        cell.cell_contents = self
+                        changed = True
+                elif nm == "acc_ref" and acc_ref is not None and cur is not acc_ref:
+                    if getattr(cur, "_make_engine", None) is not None:   # 原来是 acc 实例
+                        cell.cell_contents = acc_ref
+                        changed = True
+            if changed:
+                try:
+                    node._xtf_acc_owner = self
+                except Exception:
+                    pass
+            return changed
+        except Exception:
+            return False
+
+    def _revive_dead_acc_layers(self, node, inst, acc_ref=None, depth: int = 0, seen=None):
+        """把 acc 工厂链里「属于已 terminate 旧实例」的本插件层就地复活为活跃层。
+
+        热重载/热更新后旧层还在链上：旧模块的全局引用已清空，那一层拿不到
+        活跃实例 ⇒ 已缓存代理的抢发清理与 on_complete 搭救静默失效。
+        别的插件（如输出改写器）可能把我们包在中间、并用 `_owr_original` /
+        `_acc_original` 串链：沿属性下探，能就地复活就绝不替换（不叠新层）；
+        只有闭包形状不符、无法就地复活时才退回「用活跃实例重建一层」。
+        """
+        if node is None or depth > 8:
+            return node
+        if seen is None:
+            seen = set()
+        if id(node) in seen:
+            return node
+        seen.add(id(node))
+        owner = getattr(node, "_xtf_acc_owner", None)
+        if owner is not None:
+            if not getattr(owner, "_terminated", False):
+                return node                      # 活跃层：保持
+            if self._try_revive_acc_wrapper(node, acc_ref):
+                return node                      # 已就地复活（同一个函数对象）
+            inner = getattr(node, "_xtf_acc_original", None)
+            if inner is None or inner is node:
+                return node
+            return self._build_acc_engine_factory(
+                self._revive_dead_acc_layers(inner, inst, acc_ref, depth + 1, seen), acc_ref or inst)
+        for attr in ("_xtf_acc_original", "_owr_original", "_acc_original"):
+            inner = getattr(node, attr, None)
+            if inner is None or inner is node:
+                continue
+            fixed = self._revive_dead_acc_layers(inner, inst, acc_ref, depth + 1, seen)
+            if fixed is not inner:
+                try:
+                    setattr(node, attr, fixed)
+                except Exception:
+                    logger.debug("[xml_tag_fixer] 复活 acc 失效层失败（忽略）", exc_info=True)
+            return node
+        return node
 
     @staticmethod
     def _live_plugin_from_acc(acc, fallback):
@@ -696,8 +753,13 @@ class XmlTagFixerPlugin(BasePlugin):
             owner = getattr(cur, "_xtf_acc_owner", None)
             if owner is not None and not getattr(owner, "_terminated", False):
                 return owner
-            nxt = getattr(cur, "_xtf_acc_original", None)
-            if nxt is None or nxt is cur:
+            nxt = None
+            for attr in ("_xtf_acc_original", "_owr_original", "_acc_original"):
+                cand = getattr(cur, attr, None)
+                if cand is not None and cand is not cur:
+                    nxt = cand
+                    break
+            if nxt is None:
                 break
             cur = nxt
         return fallback
@@ -718,6 +780,31 @@ class XmlTagFixerPlugin(BasePlugin):
             inner = getattr(fn, attr, None)
             if inner is not None and inner is not fn:
                 if XmlTagFixerPlugin._acc_factory_chain_has_xtf(inner, depth + 1, seen):
+                    return True
+        return False
+
+    @staticmethod
+    def _acc_factory_chain_has_live_xtf(fn, depth: int = 0, seen=None) -> bool:
+        """链上是否有「还活着」的本插件层（已终止旧实例的层不算）。
+
+        与 `_acc_factory_chain_has_xtf` 的区别：热重载后旧层仍然在链上，
+        但它的 owner 已 terminate；此时必须补一层新的活跃层，否则协同永远失效。
+        其它插件的包装层会用 `_owr_original` / `_acc_original` 串起来，这里一并穿透。
+        """
+        if fn is None or depth > 8:
+            return False
+        owner = getattr(fn, "_xtf_acc_owner", None)
+        if owner is not None:
+            return not getattr(owner, "_terminated", False)
+        if seen is None:
+            seen = set()
+        if id(fn) in seen:
+            return False
+        seen.add(id(fn))
+        for attr in ("_owr_original", "_xtf_acc_original", "_acc_original"):
+            inner = getattr(fn, attr, None)
+            if inner is not None and inner is not fn:
+                if XmlTagFixerPlugin._acc_factory_chain_has_live_xtf(inner, depth + 1, seen):
                     return True
         return False
 
@@ -762,10 +849,20 @@ class XmlTagFixerPlugin(BasePlugin):
                 cur = getattr(proxy, "_engine_factory", None)
                 if not callable(cur):
                     continue
-                cur = self._strip_dead_acc_layers(cur)   # 先剥重载后失效的旧层
-                if getattr(cur, "_xtf_acc_owner", None) is self:
-                    continue
-                if self._acc_factory_chain_has_xtf(cur):
+                # 链上「已终止旧实例」的层就地换成活跃层（不叠在别人外层之上）
+                revived = self._revive_dead_acc_layers(cur, inst, inst)
+                if revived is not cur:
+                    try:
+                        object.__setattr__(proxy, "_engine_factory", revived)
+                    except Exception:
+                        try:
+                            proxy._engine_factory = revived
+                        except Exception:
+                            continue
+                    cur = revived
+                    patched += 1
+                # 只认「还活着」的本插件层：旧实例残留的层不能挡住补挂
+                if self._acc_factory_chain_has_live_xtf(cur):
                     continue
                 new_factory = self._build_acc_engine_factory(cur, inst)
                 try:
@@ -795,6 +892,14 @@ class XmlTagFixerPlugin(BasePlugin):
         current = getattr(inst, "_make_engine", None)
         if not callable(current):
             return
+        # 先把链上「已终止旧实例」的本插件层就地复活为活跃层（任意深度）
+        revived = self._revive_dead_acc_layers(current, self, inst)
+        if revived is not current:
+            try:
+                inst._make_engine = revived
+                current = revived
+            except Exception:
+                logger.debug("[xml_tag_fixer] acc 工厂链复活失败（忽略）", exc_info=True)
         if getattr(current, "_xtf_acc_owner", None) is self:
             self._acc_instance = inst
             self._acc_original_make_engine = getattr(current, "_xtf_acc_original", None)
@@ -808,7 +913,15 @@ class XmlTagFixerPlugin(BasePlugin):
             if patched:
                 logger.info(f"[xml_tag_fixer] 已补挂 {patched} 个 acc 缓存代理的协同层")
             return
-        current = self._strip_dead_acc_layers(current)   # 剥掉旧实例留下的失效层
+        if self._acc_factory_chain_has_live_xtf(current):
+            # 链上已有活跃的本插件层（刚复活的那层，或被别的插件压在中间）：
+            # 不重复叠加，只把缓存代理补齐
+            self._acc_instance = inst
+            self._acc_original_make_engine = None
+            patched = self._patch_cached_acc_proxies(inst)
+            if patched:
+                logger.info(f"[xml_tag_fixer] 已补挂 {patched} 个 acc 缓存代理的协同层")
+            return
         original = getattr(current, "_xtf_acc_original", current)
         make_engine = self._build_acc_engine_factory(original, inst)
         inst._make_engine = make_engine
@@ -2705,6 +2818,9 @@ class XmlTagFixerPlugin(BasePlugin):
                     self._registered_root_tags = set(cached[1])
                     ref = cached[2] if len(cached) > 2 else None
                     self._live_tag_set = ref() if callable(ref) else ref
+                else:
+                    # 没缓存（新会话 / 被淘汰）：不能沿用上一次请求的 tag_set
+                    self._live_tag_set = None
         except Exception:
             pass
         self._try_attach_stream_peers()
