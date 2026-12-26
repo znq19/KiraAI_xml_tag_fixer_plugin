@@ -21,14 +21,20 @@ _TAG_REGISTRY = False
 
 
 def _get_tag_registry():
+    """返回全局 tag_registry；不可用时返回 None。
+
+    ⚠ 只缓存**成功**结果：一次性 import 失败若被缓存成 None，本进程会永久失去
+      全局表兜底（core.tag 单独 reload 时也会拿到陈旧对象）。失败则下次重试。
+    """
     global _TAG_REGISTRY
-    if _TAG_REGISTRY is False:
-        try:
-            from core.tag import tag_registry
-            _TAG_REGISTRY = tag_registry
-        except Exception:
-            _TAG_REGISTRY = None
-    return _TAG_REGISTRY
+    if _TAG_REGISTRY is not False:
+        return _TAG_REGISTRY
+    try:
+        from core.tag import tag_registry
+    except Exception:
+        return None
+    _TAG_REGISTRY = tag_registry
+    return tag_registry
 
 
 # 本插件的 plugin_id（= manifest.json 的 plugin_id = 配置文件名）
@@ -1469,7 +1475,13 @@ class XmlTagFixerPlugin(BasePlugin):
         历史里、且不拖垮同轮其它消息。
         """
         if self._is_parseable(seg):
+            # 本来就合法（含 CDATA / 注释 / PI）⇒ 逐字节原样，绝不动它
             return [seg]
+        escaped = self._escape_specials(seg)
+        if escaped != seg and self._is_parseable(escaped):
+            # 只是裸 & / 裸 < 的问题：最小转义，保留标签结构（RootTagAction 仍生效）
+            logger.debug("标签块含裸特殊字符，已做最小转义并保留标签结构")
+            return [escaped]
         logger.debug("散段标签块本身不可解析，已按纯文字转义（避免拖垮整轮）")
         return [self._keep_text_parseable(seg)]
 
@@ -1482,7 +1494,8 @@ class XmlTagFixerPlugin(BasePlugin):
             m = self._STRAY_SINGLE_BLOCK_RE.match(text)
             tag = (m.group(1) or m.group(2)) if m else None
             if tag and self._is_root_tag(tag):
-                out.append(text if self._is_parseable(text) else self._escape_specials(text))
+                blocks = self._passthrough_or_escape_block(text)
+                out.extend(blocks)
         return out
 
     def _apply_stray_policy_preserving_blocks(self, seg: str, meta) -> list:
@@ -1528,9 +1541,9 @@ class XmlTagFixerPlugin(BasePlugin):
         tag = self._stray_block_tag(seg)
         if tag:
             if self._is_root_tag(tag):
-                # 与 _root_blocks_only/_wrap_stray_preserving_roots 对齐：root 块内容里的
-                # 裸 & / < 只转义，不把整块降级成文字（否则 RootTagAction 失效）。
-                return self._passthrough_or_escape_block(self._escape_specials(seg))
+                # 与 _root_blocks_only/_wrap_stray_preserving_roots 对齐：root 块里的
+                # 裸 & / < 只做最小转义，不把整块降级成文字（否则 RootTagAction 失效）。
+                return self._passthrough_or_escape_block(seg)
             if self._is_msg_tag(tag):
                 if self.fix_missing_msg:
                     return self._fix_single_msg(f"<msg>{seg}</msg>")
@@ -1562,8 +1575,8 @@ class XmlTagFixerPlugin(BasePlugin):
         if m:
             tag = m.group(1) or m.group(2)
             if self._is_root_tag(tag):
-                # 原样透传但过一道裸字符转义：属性/内容里的裸 & 会把框架 ET 解析炸掉
-                return self._passthrough_or_escape_block(self._escape_specials(seg))
+                # 原样透传；内容里的裸 & 由助手做最小转义（合法 CDATA/注释不动）
+                return self._passthrough_or_escape_block(seg)
             if self._is_msg_tag(tag):
                 return self._fix_single_msg(f"<msg>{seg}</msg>")
             # 未注册：成对块内部已在前置保护转义；这里补上 attrs 与自闭合块的裸 &
@@ -2013,10 +2026,10 @@ class XmlTagFixerPlugin(BasePlugin):
         让标记对落在同一消息中。
         """
         if not self.merge_marker_span_msgs or len(blocks) < 2:
-            return blocks
+            return list(blocks)
         # 快路径：整段没有任何 [ 就不可能有 [xxx] 标记（clean 多消息常见路径）
         if not any("[" in b for b in blocks):
-            return blocks
+            return list(blocks)
         result = []
         i = 0
         n = len(blocks)
@@ -2391,7 +2404,7 @@ class XmlTagFixerPlugin(BasePlugin):
                 tag_meta: list = []
                 keep_token = self._fix_xml_core(xml_str, keep_meta)   # 当作正文，保留 token
                 as_tag = self._fix_xml_core(restored_raw, tag_meta)   # 当作真标签
-                chosen = self._pick_backslash_interpretation(keep_token, as_tag)
+                chosen = self._pick_backslash_interpretation(keep_token, as_tag, raw=xml_str)
                 if chosen == keep_token:
                     return chosen, keep_meta
                 return chosen, tag_meta
@@ -2404,54 +2417,82 @@ class XmlTagFixerPlugin(BasePlugin):
         except Exception:
             return -1
 
-    def _pick_backslash_interpretation(self, keep_token: str, as_tag: str) -> str:
-        r"""`<\/msg>` 有两种解释：模型打错的真闭合标签 / 正文里讨论的术语。
+    def _backslash_is_literal(self, raw: str) -> bool:
+        r"""按 token 在**原文**里的位置判断它更像「正文里讨论的字面量」还是「打错的真标签」。
 
-        判据（按优先级）：
-        1. 「当作真标签」不可解析而「保留 token」可解析
-           ⇒ 还原会弄坏结果，保留 token（它其实是正文）；
-        2. 「当作真标签」把消息**切碎成更多条**
-           ⇒ 说明它并不是在闭合当前结构，而是正文里的字面量，保留 token；
-        3. 否则 ⇒ 按真标签处理（这正是用户遇到的现象：末尾冒 <\/msg> 乱码）。
+        与配置无关（不再看策略处理后的结果，避免 fix_missing_msg / strip_reasoning_block
+        把散文字包进 <msg> 后判据失效）：
+
+        - 闭合 `<\/x>`：后面紧跟同一段文字（到下一个 `<` 之前还有非空白）
+          ⇒ 是在讨论这个写法，例如 `讨论 <\/msg> 的写法` ⇒ 字面量。
+          后面直接是标签或结尾 ⇒ 是忘写闭合的打错，例如 `你好<\/msg>`、`</text><\/msg>\n<msg>`。
+        - 开口 `<\x>`：前面是普通文字（不是标签结尾 `>`、也不是开头）
+          ⇒ 是在正文里提到它，例如 `使用 <\msg> 标记` ⇒ 字面量。
+          位于开头或紧跟 `>` ⇒ 是模型把新消息的开口写错了，例如 `<\msg><text>hi</text></msg>`。
+        """
+        for m in _BACKSLASH_TAG_RE.finditer(raw):
+            prefix = raw[:m.start()]
+            suffix = raw[m.end():]
+            nxt = suffix.find("<")
+            after = (suffix if nxt == -1 else suffix[:nxt]).strip()
+            if m.group(1):                      # 闭合 <\/x>
+                if after:
+                    return True
+            else:                               # 开口 <\x>
+                stripped = prefix.rstrip()
+                if stripped and not stripped.endswith(">"):
+                    return True
+        return False
+
+    def _pick_backslash_interpretation(self, keep_token: str, as_tag: str, raw: str = None) -> str:
+        r"""`<\/msg>`、`<\msg>` 有两种解释：模型打错的真标签 / 正文里讨论的术语。
+
+        判据（按优先级，全部与配置无关）：
+        1. 「当作真标签」不可解析而「保留 token」可解析 ⇒ 保留 token；
+        2. token 位置是**字面量形态**（见 _backslash_is_literal）⇒ 保留 token；
+        3. 还原后把内容切到 msg 外（有实质散文字）⇒ 保留 token（切碎）；
+        4. 否则 ⇒ 按真标签处理（用户截图里的现象：末尾冒 <\/msg> 乱码、
+           或第二条消息开口写成 <\msg>）。
         """
         keep_ok = self._is_parseable(keep_token)
         tag_ok = self._is_parseable(as_tag)
         if keep_ok and not tag_ok:
             logger.debug("反斜杠标签还原后不可解析，按正文处理（保留 token）")
             return keep_token
+        if raw and self._backslash_is_literal(raw):
+            logger.debug("反斜杠 token 出现在正文语境（位置判据），按字面量保留")
+            return keep_token
         if keep_ok and tag_ok:
-            # 还原后若把原本在 <msg> 内的正文拆成了 msg 外的散文字（不是纯闭合标签残片），
-            # 说明这个 token 其实是正文里讨论的字面量 ⇒ 保留 token。
+            # 只有「keep 路径本来就有消息」时，还原把内容切到消息外才算切碎；
+            # keep 路径一条消息都没有时（默认不补 msg 的裸文本 + <\/msg> 尾巴），
+            # 没有可切的东西，应当还原（1.6.0 也是还原的）。
             if "<msg" in keep_token and self._has_meaningful_stray(as_tag):
-                logger.debug("反斜杠标签还原会把正文拆到 msg 外，按正文处理（保留 token）")
+                logger.debug("反斜杠标签还原会把内容切到消息外，按正文处理（保留 token）")
                 return keep_token
             n_keep = self._count_msgs(keep_token)
             n_tag = self._count_msgs(as_tag)
-            # n_keep == 0（1.7.0 默认不补 msg 时）且还原后得到更多干净消息
-            # ⇒ 这是模型把开口写成 <\msg> 的真实标签，必须还原（1.6.0 默认下会还原）。
-            # 只有 n_keep > 0 且还原把内容切到 msg 外（有实质散文字）时才算「切碎」。
-            if n_keep > 0 and n_tag > n_keep and self._has_meaningful_stray(as_tag):
-                logger.debug("反斜杠标签会切碎消息，按正文处理（保留 token）")
-                return keep_token
-            if n_keep == 0 and n_tag > 0 and not self._is_parseable(keep_token):
-                logger.debug("开口反斜杠标签还原为真标签")
+            if n_tag > max(n_keep, 0):
+                logger.debug("反斜杠标签还原为真标签（新增干净消息，无内容外泄）")
                 return as_tag
         return as_tag
 
-    @staticmethod
-    def _has_meaningful_stray(xml_text: str) -> bool:
-        """msg 外是否有实质正文（排除仅由闭合标签残片构成的尾巴）。"""
+    def _has_meaningful_stray(self, xml_text: str) -> bool:
+        """msg 外是否有**实质散文字**（会被策略包出去或丢掉的文字）。
+
+        排除：仅由标签残片构成的尾巴、以及已注册 root 标签块（`<ignore>` /
+        `<wake_extend>` 等）——它们是合法结构，不是「被切碎的内容」。
+        """
         try:
             root = ET.fromstring(f"<root>{xml_text}</root>")
         except Exception:
             return True
         parts = []
-        if (root.text or "").strip():
+        if root.text:
             parts.append(root.text)
         for child in root:
-            if child.tag != "msg":
+            if child.tag != "msg" and not self._is_root_tag(child.tag):
                 parts.append("".join(child.itertext()))
-            if (child.tail or "").strip():
+            if child.tail:
                 parts.append(child.tail)
         text = "".join(parts)
         cleaned = re.sub(r"</?[A-Za-z][^<>]*>", "", text)
@@ -2562,7 +2603,8 @@ class XmlTagFixerPlugin(BasePlugin):
             extra = getattr(event, "extra", None) or {}
             if getattr(event, "is_subagent_stub", False) or extra.get("_subagent_stub"):
                 return
-            if type(event).__name__ == "SubAgentEvent" or hasattr(event, "agent_session"):
+            if type(event).__name__ == "SubAgentEvent" or (
+                    getattr(event, "agent_session", None) is not None):
                 return
         except Exception:
             pass

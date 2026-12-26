@@ -666,6 +666,66 @@ async def _sub_skip_probe():
 check("SubAgentEvent 形状事件被跳过（正文原样）",
       asyncio.run(_sub_skip_probe()) == '<msg><text>A & B</text></msg>')
 
+# ── 6c9. 开口反斜杠的边界判据（真打错才还原，正文讨论不还原）──
+BS9 = chr(92)
+p9 = plugin()
+p9._registered_msg_tags = {"text"}
+out9a = p9.fix_xml("<" + BS9 + "msg><text>hi</text></msg>")
+check("开头开口反斜杠还原成真消息", out9a.strip() == "<msg><text>hi</text></msg>", repr(out9a))
+out9b = p9.fix_xml("<msg><text>A</text></msg><" + BS9 + "msg><text>B</text></msg>")
+check("紧跟 </msg> 后的开口反斜杠还原为第二条消息",
+      out9b.count("<msg>") == 2 and "B" in out9b, repr(out9b))
+out9c = p9.fix_xml("<msg><text>讨论 <" + BS9 + "/msg> 写法</text></msg>")
+check("正文里的闭合反斜杠仍按字面保留", BS9 + "/msg" in out9c, repr(out9c))
+out9d = p9.fix_xml("<msg><text>讨论 <" + BS9 + "msg> 写法</text></msg>")
+check("正文里的开口反斜杠不新增消息", out9d.count("<msg>") == 1, repr(out9d))
+
+# ── 6c10. 五轮审计修复：反斜杠位置判据（配置无关）/ CDATA 不被误转义 / agent_session=None ──
+BS10 = chr(92)
+for cfg10, tag10 in (({}, "默认"), ({"fix_missing_msg": True}, "补msg"), ({"strip_reasoning_block": True}, "处理散段")):
+    p10 = plugin(cfg10)
+    p10._registered_msg_tags = {"text"}
+    p10._registered_root_tags = {"wake_extend", "ignore"}
+    lit = p10.fix_xml("<msg><text>你说的 <" + BS10 + "/msg> 这个写法不对</text></msg>")
+    check(f"{tag10}：正文讨论的闭合反斜杠不被错拆（配置无关）",
+          BS10 + "/msg" in lit and lit.count("<msg>") == 1, repr(lit))
+    lit2 = p10.fix_xml("<msg><text>使用 <" + BS10 + "msg> 标记</text></msg>")
+    check(f"{tag10}：正文讨论的开口反斜杠不新增消息",
+          lit2.count("<msg>") == 1 and "标记" in lit2, repr(lit2))
+    fix1 = p10.fix_xml("<msg><text>你好<" + BS10 + "/msg>")
+    check(f"{tag10}：未闭合消息里的反斜杠仍还原", BS10 + "/" not in fix1, repr(fix1))
+    fix2 = p10.fix_xml("<msg><text>t</text><" + BS10 + "/msg>\n<msg><text>说</text></msg>")
+    check(f"{tag10}：闭合后紧跟标签时还原为两条干净消息",
+          BS10 + "/" not in fix2 and fix2.count("<msg>") == 2, repr(fix2))
+    fix3 = p10.fix_xml("<" + BS10 + "msg><text>前</text></msg>\n<wake_extend>开")
+    check(f"{tag10}：开口反斜杠 + root 尾巴也还原",
+          fix3.count("<msg>") == 1 and "<wake_extend>" in fix3, repr(fix3))
+
+# root 块里的 CDATA / 注释 / PI 不得被误转义（本来就合法 ⇒ 逐字节原样）
+p11 = plugin()
+p11._registered_msg_tags = {"text"}
+p11._registered_root_tags = {"ignore"}
+for raw11 in ('<ignore><![CDATA[内心戏 & 独白]]></ignore>',
+              '<ignore><!-- c<d -->说明</ignore>',
+              '<ignore><?pi a&b?>x</ignore>'):
+    o11 = p11.fix_xml(raw11)
+    check(f"合法 root 块逐字节保真：{raw11[:26]!r}", o11 == raw11, repr(o11))
+
+# agent_session=None 的事件不应被当成子代理事件跳过
+class _NullSessionEvent:
+    sid = "qq:gm:1"
+    extra = {}
+    agent_session = None
+
+async def _null_probe():
+    pz = plugin()
+    pz._registered_msg_tags = {"text"}
+    r = types.SimpleNamespace(text_response="<msg><text>a&b</text></msg>", tool_calls=[], reasoning_content="")
+    await pz.on_llm_response(_NullSessionEvent(), r)
+    return r.text_response
+
+check("agent_session=None 的主事件仍正常修复", "&amp;" in asyncio.run(_null_probe()), asyncio.run(_null_probe()))
+
 # ── 6d. 硬审计修复项回归 ──
 # D1 开启补 msg / 处理散段时，多块散段里的 root 标签仍留在 root
 for cfg in ({"fix_missing_msg": True}, {"strip_reasoning_block": True}):

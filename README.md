@@ -44,6 +44,11 @@
   - 未闭合 root 标签处理加速：2000 个未闭合已注册标签 870ms → 约 6ms（先按标签统计开/闭数量，仅必要时做深度配对）。
   - 补 `run_tests.sh`：全量自检并行跑（每套件独立 cwd 与日志目录，避免共享 `data/log.log` 互相干扰；`XMLFIX_TEST_JOBS` 可调并发）。
   - README 配置表补全 `wrap_mode` / `force_wrap_tags` / `text_at_exclude_domains`；schema 补 `no_wrap_tags`/`text_at_exclude_domains` 中文名。
+- **五轮硬审计修复**：
+  - **反斜杠标签判据改为「看原文位置」，与配置无关**：`<\/msg>` 后面紧跟正文（`讨论 <\/msg> 的写法`）或 `<\msg>` 前面是正文（`使用 <\msg> 标记`）⇒ 按字面量保留；位于开头/紧跟 `>` 的开口、或后面直接接标签/结尾的闭合 ⇒ 还原成真标签。修复了在开启「补全缺失的msg标签」或「处理 msg 外杂散内容」时正文讨论被错拆成两条消息的问题。
+  - **合法 root 块不再被误转义**：`<ignore><![CDATA[…]]></ignore>`、`<ignore><!-- -->…</ignore>`、`<ignore><?pi ?>…</ignore>` 本来就合法 ⇒ 逐字节原样；只有确实不可解析时才做最小转义（保留标签），最后才整段转义兜底。
+  - `tag_registry` 只缓存成功结果（一次性 import 失败不再永久关掉全局表兜底）；`agent_session` 判定改为 `is not None`（`agent_session=None` 的主事件不被误跳）；标记合并快路径返回新列表（保持原契约）。
+  - 官方原生子代理实测（真实 `SubAgentManager`/`SubAgentExecutor`/`SubAgentEvent` + sqlite 会话落库）：`chat` 路径按请求工具正常搭救并执行、负例逐字节不动、`webchat:dm:admin` 的 `chat_stream` 路径不搭救不报错、并发两个子代理不串工具集、中断无残留任务、卸载后接管点完全还原且再次 spawn 正常；子代理事件即使被派发到 ON_LLM_RESPONSE 也不被子代理文本被改写。
 - **三轮硬审计修复**：
   - **root 标签块内容含裸 `&` 也不再被降级**：`<ignore>内心&</ignore>` 现在留在 root（转义成 `&amp;`），不再被塞进 `<msg>` 丢失 RootTagAction 语义。
   - **跨消息 `[xxx]` 标记合并恢复**：`noop` 字节保真捷径原本早于合并执行，导致「两端都是良构 `<msg>`」时折扇留穗式合并被跳过；现在合并先做、有变化就不走捷径。
@@ -59,7 +64,7 @@
   - **noop 捷径加护栏**：输入本身不可解析时不走「字节保真」捷径（`str.strip()` 会吃掉 `\x0b`/`\x0c` 导致漏判）。
   - **不可弱引用的客户端也记账**：`__slots__` 无 `__weakref__` 的客户端卸载后不再残留包装。
   - `text_at_exclude_domains` 显式清空被尊重（不再偷偷回退默认表）；`KiraMessageBatchEvent` 导入加兜底（仅作类型标注）。
-- **测试**：新增 `tests/test_v170.py` 190 项；原有 9 套更新并全绿（合计 775 条断言 + 17 场景）；v3.5.4 真实 `PluginManager` 加载/重载/终止、acc 真实代理组合、多插件同进程实机矩阵（123 项）、迁移与 WebUI 保存回滚、真实 `ToolExecutor` 端到端搭救均通过；5 万条真实语料差分 **0 不可解析 / 0 异常**。
+- **测试**：新增 `tests/test_v170.py` 213 项；原有 9 套更新并全绿（合计 798 条断言 + 17 场景）；v3.5.4 真实 `PluginManager` 加载/重载/终止、acc 真实代理组合、多插件同进程实机矩阵（123 项）、迁移与 WebUI 保存回滚、真实 `ToolExecutor` 端到端搭救均通过；5 万条真实语料差分 **0 不可解析 / 0 异常**。
 - 市场 `subagent` 插件会把子代理结果广播到 `ON_LLM_RESPONSE`（带 `is_subagent_stub` 标记），本插件按其约定跳过、不改写子代理正文。
 - 已知边界：直接调用 `chat_stream` 的第三方插件/框架 `run_stream` 路径不在搭救范围（IM 主链路、acc 抢发、框架内置子代理的 `chat` 路径均覆盖；webchat 管理会话的子代理走 `chat_stream`，不搭救但不受影响）。若同时启用 `kira-ai-plugin-multi-decision`，其 `SYS_HIGH` 的 `wrap_plain_reply` 会先于本插件把无 `<msg>` 文本包成消息——本插件不与其争抢（见兼容说明）。
 
