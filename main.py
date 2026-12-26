@@ -1,7 +1,6 @@
 import json
 import re
 import weakref
-import bisect
 import xml.etree.ElementTree as ET
 from functools import lru_cache
 from typing import Optional
@@ -166,8 +165,6 @@ def migrate_config_once(config_path) -> Optional[str]:
       4. 写回后重新解析校验，确认配置仍完整可读
       5. 任何一步失败 → 放弃迁移，保持原文件不变
     """
-    import os
-
     cfg = _read_json(config_path)
     if cfg is None:
         # 文件不存在 = 全新安装，schema 默认值即 false，无需迁移
