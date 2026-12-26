@@ -641,13 +641,19 @@ class ToolRescue:
         self.plugin._note_rescued(calls)  # 反馈记录（默认关）
         return True
 
+    def _global_tool_set(self):
+        try:
+            tm = getattr(self.plugin.ctx, "tool_mgr", None)
+            return getattr(tm, "tool_set", None)
+        except Exception:
+            return None
+
     def _tool_names(self) -> set:
         req_names = _request_tool_names(self._req_tools)
         if req_names:
             return req_names
         try:
-            tm = getattr(self.plugin.ctx, "tool_mgr", None)
-            ts = getattr(self._req_tools, "tools", None) and self._req_tools or getattr(tm, "tool_set", None)
+            ts = self._global_tool_set()
             tools = getattr(ts, "tools", None) or []
             if isinstance(tools, dict):
                 names = set(tools.keys())
@@ -925,7 +931,11 @@ class ToolRescue:
         try:
             if isinstance(container, (list, tuple, dict)):
                 return name in _request_tool_names(container)
-            return name in container
+            try:
+                return name in container
+            except TypeError:
+                # 容器没实现 __contains__（如简单命名空间包装的 dict 工具表）
+                return name in _request_tool_names(container)
         except Exception:
             return False
 
@@ -950,23 +960,82 @@ class ToolRescue:
             return False
         return self._validate_schema(name, args)
 
-    def _schema_of(self, name: str) -> Optional[dict]:
+    @staticmethod
+    def _extract_parameters(tool) -> Optional[dict]:
+        """从各种工具形态里取 JSON schema 的 parameters 子字典。
+
+        支持：BaseTool（get_schema/类属性）、OpenAI 工具 dict
+        （{"type":"function","function":{"name","parameters"}}）、
+        裸 schema dict、{"name","parameters"} dict。取不到返回 None。
+        """
+        if tool is None:
+            return None
+        if isinstance(tool, dict):
+            if isinstance(tool.get("parameters"), dict):
+                return tool["parameters"]
+            fn = tool.get("function")
+            if isinstance(fn, dict) and isinstance(fn.get("parameters"), dict):
+                return fn["parameters"]
+            if tool.get("type") == "object" and isinstance(tool.get("properties"), dict):
+                return tool
+            return None
+        getter = getattr(tool, "get_schema", None)
+        if callable(getter):
+            try:
+                schema = getter()
+            except Exception:
+                schema = None
+            if isinstance(schema, dict):
+                if isinstance(schema.get("parameters"), dict):
+                    return schema["parameters"]
+                if schema.get("type") == "object" and isinstance(schema.get("properties"), dict):
+                    return schema
+        attrs = getattr(tool, "parameters", None)
+        if isinstance(attrs, dict) and (attrs.get("properties") or attrs.get("required")):
+            return attrs
+        return None
+
+    def _find_tool(self, container, name: str):
+        """在工具容器（ToolSet / dict / list[dict|BaseTool]）里按名字找工具。"""
+        if container is None:
+            return None
         try:
-            container = self._req_tools
-            if container is None:
-                container = self.plugin.ctx.tool_mgr.tool_set
+            if isinstance(container, dict):
+                if name in container:
+                    return container[name]
+                tools = container.get("tools")
+                if tools:
+                    return self._find_tool(tools, name)
+                return None
+            if isinstance(container, (list, tuple, set)):
+                for t in container:
+                    if isinstance(t, dict):
+                        fn = t.get("function")
+                        n = (fn.get("name") if isinstance(fn, dict) else None) or t.get("name")
+                    else:
+                        n = getattr(t, "name", None)
+                    if n == name:
+                        return t
+                return None
             getter = getattr(container, "get", None)
-            tool = getter(name) if callable(getter) else None
-            if tool is None and isinstance(container, dict):
-                tool = container.get(name)
-            schema = tool.get_schema() if hasattr(tool, "get_schema") else (
-                tool if isinstance(tool, dict) else None)
-            if isinstance(schema, dict) and "parameters" not in schema and "name" in schema:
-                schema = schema.get("function") or schema
-            params = (schema or {}).get("parameters") if isinstance(schema, dict) else None
-            return params or (schema if isinstance(schema, dict) and schema.get("type") == "object" else {})
+            if callable(getter):
+                return getter(name)
+            return self._find_tool(getattr(container, "tools", None), name)
         except Exception:
-            return {}
+            return None
+
+    def _schema_of(self, name: str) -> Optional[dict]:
+        """取工具 parameters schema：先查本次请求的工具容器，再查全局工具表。
+
+        拿不到 schema 时返回 {}（与历史行为一致：required 校验退化为宽容通过），
+        但会打 debug 便于排查「工具存在却读不到 schema」的情况。
+        """
+        for container in (self._req_tools, self._global_tool_set()):
+            params = self._extract_parameters(self._find_tool(container, name))
+            if params:
+                return params
+        logger.debug("[xml_tag_fixer] 未取到工具 %s 的 schema（参数校验将宽容通过）", name)
+        return {}
 
     def _validate_schema(self, name: str, args: dict) -> bool:
         schema = self._schema_of(name)

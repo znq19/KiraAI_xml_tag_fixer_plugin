@@ -572,6 +572,47 @@ for raw in ("\x0b散段", "散\x0c", "散\x03段"):
     o = pn.fix_xml(raw)
     check(f"非法控制字符不走 noop：{raw!r}", parseable(o), repr(o))
 
+# ── 6c5. 请求级工具容器各种形态：schema 必须取得到（否则参数校验会被放宽）──
+pr5, r5 = mk_rescue()
+pr5._registered_msg_tags = {"text"}
+pr5._registered_root_tags = set()
+loose5 = '先看图\n\n<read_media">\n<media_ids>["i48531d96"]</media_ids>'
+# 形态 1：request.tools 是 OpenAI 工具 dict 列表（含 parameters）
+tools_list = [{"type": "function", "function": {"name": "read_media", "description": "d",
+              "parameters": {"type": "object", "properties": {"media_ids": {"type": "array"}},
+                             "required": ["media_ids"]}}}]
+resp1 = types.SimpleNamespace(text_response=loose5, tool_calls=[], reasoning_content="")
+ok1 = r5.translate(resp1, types.SimpleNamespace(tools=tools_list, tool_set=None))
+check("tools dict 列表形态：schema 生效并搭救", ok1 and json.loads(resp1.tool_calls[0]["function"]["arguments"]) == {"media_ids": ["i48531d96"]}, resp1.tool_calls)
+# 形态 2：同形态但缺 required ⇒ 必须拒绝注入（证明 schema 真的被读到）
+bad5 = '先看图\n\n<read_media">\n<media_ids></media_ids>'
+resp2 = types.SimpleNamespace(text_response=bad5, tool_calls=[], reasoning_content="")
+ok2 = r5.translate(resp2, types.SimpleNamespace(tools=tools_list, tool_set=None))
+check("tools dict 列表形态：缺 required 不注入", ok2 is False and not resp2.tool_calls, resp2.tool_calls)
+# 形态 3：dict 形态 tool_set {"name": tool}
+class _T5:
+    def __init__(self, n, sch): self.name = n; self._s = sch
+    def get_schema(self): return {"name": self.name, "parameters": self._s}
+dict_ts = types.SimpleNamespace(tools={"read_media": _T5("read_media", {"type": "object", "properties": {"media_ids": {"type": "array"}}, "required": ["media_ids"]})},
+                                __contains__=lambda self, n: n in self.tools)
+resp3 = types.SimpleNamespace(text_response=loose5, tool_calls=[], reasoning_content="")
+ok3 = r5.translate(resp3, types.SimpleNamespace(tools=None, tool_set=dict_ts))
+check("dict 工具容器形态：正常搭救", ok3 and bool(resp3.tool_calls), resp3.tool_calls)
+# 形态 4：ToolSet（真实框架形态）
+class _TS5:
+    def __init__(self, tools): self.tools = tools
+    def __contains__(self, n): return any(getattr(t, "name", None) == n for t in self.tools)
+    def get(self, n):
+        for t in self.tools:
+            if getattr(t, "name", None) == n: return t
+resp4 = types.SimpleNamespace(text_response=loose5, tool_calls=[], reasoning_content="")
+ok4 = r5.translate(resp4, types.SimpleNamespace(tools=None, tool_set=_TS5([_T5("read_media", {"type": "object", "properties": {"media_ids": {"type": "array"}}, "required": ["media_ids"]})])))
+check("ToolSet 形态：正常搭救", ok4 and bool(resp4.tool_calls), resp4.tool_calls)
+resp5 = types.SimpleNamespace(text_response=bad5, tool_calls=[], reasoning_content="")
+ok5 = r5.translate(resp5, types.SimpleNamespace(tools=None, tool_set=_TS5([_T5("read_media", {"type": "object", "properties": {"media_ids": {"type": "array"}}, "required": ["media_ids"]})])))
+check("ToolSet 形态：缺 required 不注入", ok5 is False and not resp5.tool_calls, resp5.tool_calls)
+check("_req_tools 用完即还原", r5._req_tools is None, r5._req_tools)
+
 # ── 6d. 硬审计修复项回归 ──
 # D1 开启补 msg / 处理散段时，多块散段里的 root 标签仍留在 root
 for cfg in ({"fix_missing_msg": True}, {"strip_reasoning_block": True}):
