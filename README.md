@@ -44,8 +44,17 @@
   - 未闭合 root 标签处理加速：2000 个未闭合已注册标签 870ms → 约 6ms（先按标签统计开/闭数量，仅必要时做深度配对）。
   - 补 `run_tests.sh`：全量自检并行跑（每套件独立 cwd 与日志目录，避免共享 `data/log.log` 互相干扰；`XMLFIX_TEST_JOBS` 可调并发）。
   - README 配置表补全 `wrap_mode` / `force_wrap_tags` / `text_at_exclude_domains`；schema 补 `no_wrap_tags`/`text_at_exclude_domains` 中文名。
-- **测试**：新增 `tests/test_v170.py` 134 项；原有 9 套更新并全绿；v3.5.4 真实 `PluginManager` 加载/重载/终止、acc 真实代理组合、多插件同进程实机矩阵、迁移实机测试通过。
-- 已知边界：直接调用 `chat_stream` 的第三方插件/框架 `run_stream` 路径不在搭救范围（IM 主链路、acc 抢发、subagent 默认路径均覆盖）。若同时启用 `kira-ai-plugin-multi-decision`，其 `SYS_HIGH` 的 `wrap_plain_reply` 会先于本插件把无 `<msg>` 文本包成消息——本插件不与其争抢（见兼容说明）。
+- **二轮硬审计修复**：
+  - **只搭救本次请求实际提供的工具**：`translate(resp, request)` 优先用 `request.tool_set` / `request.tools` 的工具名判定；其它插件（如 sustained-chat 按唤醒状态过滤 `read_media`）把某工具从本轮请求里摘掉后，本插件不会再把它注入执行（避免执行被刻意禁用的工具）。取不到明确工具名时回退全局工具表，能力不缩水。
+  - **跳过子代理 stub 事件**：市场 `subagent` 插件会把子代理结果广播到 `ON_LLM_RESPONSE`（带真实 sid + `is_subagent_stub`/`extra._subagent_stub`）。这类文本不是 IM 输出契约，现在按该插件的约定直接跳过，不再把子代理正文里的 `<`/`&`/`<file>` 转义搬动。
+  - **`_STRAY_SELF_CLOSE_RE` 尊重引号**：`<record url="a/>b"/>` 不再被从属性中间切开导致内容丢失。
+  - **单块识别必须整段**：`<ignore>a</ignore></text><ignore>b</ignore>` 不再被误判成单个 `<ignore>` 块而原样透传（会绕过可解析闸门）。
+  - **透传前校验可解析**：病态标签块（`<text>a<x</text>`）改按纯文字转义，不再把不可解析内容塞回结果。
+  - **noop 捷径加护栏**：输入本身不可解析时不走「字节保真」捷径（`str.strip()` 会吃掉 `\x0b`/`\x0c` 导致漏判）。
+  - **不可弱引用的客户端也记账**：`__slots__` 无 `__weakref__` 的客户端卸载后不再残留包装。
+  - `text_at_exclude_domains` 显式清空被尊重（不再偷偷回退默认表）；`KiraMessageBatchEvent` 导入加兜底（仅作类型标注）。
+- **测试**：新增 `tests/test_v170.py` 174 项；原有 9 套更新并全绿（合计 745 条断言 + 17 场景）；v3.5.4 真实 `PluginManager` 加载/重载/终止、acc 真实代理组合、多插件同进程实机矩阵（123 项）、迁移与 WebUI 保存回滚、真实 `ToolExecutor` 端到端搭救均通过；5 万条真实语料差分 **0 不可解析 / 0 异常**。
+- 已知边界：直接调用 `chat_stream` 的第三方插件/框架 `run_stream` 路径不在搭救范围（IM 主链路、acc 抢发、框架内置子代理的 `chat` 路径均覆盖；webchat 管理会话的子代理走 `chat_stream`，不搭救但不受影响）。若同时启用 `kira-ai-plugin-multi-decision`，其 `SYS_HIGH` 的 `wrap_plain_reply` 会先于本插件把无 `<msg>` 文本包成消息——本插件不与其争抢（见兼容说明）。
 
 ### 1.6.0（KiraAI v3.5.2）
 - **工具搭救包装生命周期修复**（issue #11）：
@@ -295,7 +304,7 @@
 | 未注册标签结构保护 | 内置 | 无需配置：`_handle_unclosed_tail` 与 `_protect_stray_blocks` **不受总开关影响**。前者保证未闭合 `reasoning` 不会吞掉后面的真消息（在下一个 `<msg>` 前补闭合），后者保证思考块内的 `<msg>` 草稿不会被当成真消息发出（内部转义）|
 | 孤儿标签残片清理 | 内置（1.5.7 起） | 最终可见 `<text>` 中，仅清理独立成行的任意 `</xxx>` 与工具截断残片；行内讲解、代码、比较式、真实自定义标签均不受影响。工具族仍受「清理工具调用碎片」开关控制，显式逐字保真模式优先 |
 | acc / QQ 官方流式协同 | 内置（1.5.7 起） | acc 抢发前清理候选段并同步台账，完成时接工具搭救；QQ 官方只清理 token 预览文字。可逆挂接、异常回退、无工具直调不翻译，不需要也不修改其他插件的配置 |
-| 文本 @数字 转 at 标签 | 关 | 实验性，AI 经常输出无效 @数字 时再开；边界判据在原文位置判定，不会因切段丢上下文 |
+| convert_text_at_to_tag（文本 @数字 转 at 标签） | 关 | 实验性，AI 经常输出无效 @数字 时再开；边界判据在原文位置判定，不会因切段丢上下文 |
 | text_at_exclude_domains（排除的邮箱域名后缀） | `com/cn/net/...` | `@数字.后缀` 像邮箱时不转 at 的域名后缀表，可自行增删 |
 | 工具调用搭救（DeepSeek 救星） | **开**（1.7.0 起） | 模型把工具调用写成文本时自动翻译成原生 tool_calls：DSML 泄漏、自造 XML 工具标签、残引号/漏闭合的 `<read_media">` 等、`<\|channel\|>commentary` 频道。已注册输出标签、`<msg>` 内、代码/行内代码内、非已注册工具、参数不符合 schema 都不碰；本轮已有真调用只清残片不重复执行 |
 | 搭救提示反馈 | 关 | 搭救成功后下一轮给模型一条 persist=False 的当轮提示（不落记忆），默认关闭=完全无感 |

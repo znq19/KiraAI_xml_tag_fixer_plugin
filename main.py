@@ -11,7 +11,10 @@ from core.plugin import BasePlugin, logger, on, Priority
 from core.provider import LLMResponse
 from core.chat import MessageChain
 from core.chat.message_elements import At, Record, Reply
-from core.chat.message_utils import KiraMessageBatchEvent
+try:                                   # 仅用于类型标注；异常路径下不阻断插件加载
+    from core.chat.message_utils import KiraMessageBatchEvent
+except Exception:                      # pragma: no cover
+    KiraMessageBatchEvent = object
 
 # 本插件的 plugin_id（= manifest.json 的 plugin_id = 配置文件名）
 PLUGIN_ID = "xml_tag_fixer"
@@ -300,10 +303,15 @@ class XmlTagFixerPlugin(BasePlugin):
             "record", "file", "video", "poke", "json",
         }
         self._registered_root_tags: set = set()
-        # 排除的邮箱域名后缀（额外保护）；显式配成 null 时回退默认，避免迭代 None 崩
-        self.text_at_exclude_domains = cfg.get("text_at_exclude_domains") or [
-            "com", "cn", "net", "org", "edu", "gov", "io", "co", "uk", "jp", "de", "fr", "ru"
-        ]
+        # 排除的邮箱域名后缀（额外保护）。
+        # 未配置 / 配成 null → 用默认表；显式配成空列表 → 尊重用户（不再回退默认）。
+        _domains = cfg.get("text_at_exclude_domains")
+        if _domains is None:
+            _domains = ["com", "cn", "net", "org", "edu", "gov", "io",
+                        "co", "uk", "jp", "de", "fr", "ru"]
+        elif not isinstance(_domains, (list, tuple, set)):
+            _domains = [str(_domains)]
+        self.text_at_exclude_domains = [str(d).strip() for d in _domains if str(d).strip()]
         # 框架内置媒体/控制标签：内容不是普通文本，完全不递归、不包裹
         self.IGNORE_TAGS = {
             "file", "record", "video", "image", "sticker", "forward", "reply", "reasoning",
@@ -781,7 +789,7 @@ class XmlTagFixerPlugin(BasePlugin):
                     except Exception:
                         has_tools = bool(getattr(request, "tools", None) or getattr(request, "tool_set", None))
                     if rescue is not None and not getattr(rescue, "_terminated", False) and has_tools:
-                        rescue.translate(resp)
+                        rescue.translate(resp, request)
             except Exception:
                 logger.exception("[xml_tag_fixer] acc 工具搭救异常（保留原响应）")
             try:
@@ -916,7 +924,8 @@ class XmlTagFixerPlugin(BasePlugin):
     )
     # 散段是「单个标签块」（成对或自闭合）的识别
     _STRAY_SINGLE_BLOCK_RE = re.compile(
-        r"^<([a-zA-Z][\w-]*)(?:\s[^>]*)?>.*?</\1>$|^<([a-zA-Z][\w-]*)(?:\s[^>]*)?/>$", re.DOTALL)
+        r"^<([a-zA-Z][\w-]*)(?:\s[^>]*)?>(?:(?!</?\1(?:\s[^>]*)?>).)*?</\1>\Z"
+        r"|^<([a-zA-Z][\w-]*)(?:\s[^>]*?)?/>\Z", re.DOTALL)
     # 标签开口（判断未闭合尾巴用；属性懒惰匹配，避免吞掉自闭合的 /）
     _TAG_OPEN_RE = re.compile(r"<([a-zA-Z][\w-]*)(?:\s[^>]*?)?(/?)>")
 
@@ -1322,7 +1331,9 @@ class XmlTagFixerPlugin(BasePlugin):
         return xml_escape(text)
 
     # 散段里的自闭合标签块（`<record url="a"/>` / `<think/>`）
-    _STRAY_SELF_CLOSE_RE = re.compile(r"<([a-zA-Z][\w-]*)((?:\s[^>]*?)?/)>")
+    # ★ 属性部分容忍引号：`<record url="a/>b"/>` 里的 `/>` 在引号内，不是自闭合结尾
+    _STRAY_SELF_CLOSE_RE = re.compile(
+        r"""<([a-zA-Z][\w-]*)((?:\s(?:[^>"']|"[^"]*"|'[^']*')*?)?/)>""")
 
     def _partition_stray_segment(self, seg: str) -> list:
         """把散段按原顺序拆成 [(is_tag_block, text), ...]。
@@ -1397,7 +1408,7 @@ class XmlTagFixerPlugin(BasePlugin):
                 out.extend(self._fix_single_msg(f"<msg>{text}</msg>" if prewrapped else text))
 
         for is_block, text in pieces:
-            if is_block:
+            if is_block and self._is_parseable(text):
                 m = self._STRAY_SINGLE_BLOCK_RE.match(text)
                 tag = (m.group(1) or m.group(2)) if m else None
                 if tag and tag in self._registered_root_tags:
@@ -1406,7 +1417,21 @@ class XmlTagFixerPlugin(BasePlugin):
                     continue
             buf.append(text)
         flush()
-        return out or [seg]
+        # ★ 绝不返回未处理的原始段：那会绕过逐块可解析闸门，把不可解析内容塞回结果
+        #   （框架 ET 解析失败 ⇒ 本轮 0 条消息）。无有效内容时按旧语义丢弃。
+        return out
+
+    def _passthrough_or_escape_block(self, seg: str) -> list:
+        """标签块原样透传，但前提是它本身可解析；否则按纯文字转义。
+
+        病态块（如 `<text>a<x</text>`）若原样留在 root，会让框架整段
+        `ET.fromstring` 失败 ⇒ 本轮一条消息都发不出去。转义成文字后内容仍在
+        历史里、且不拖垮同轮其它消息。
+        """
+        if self._is_parseable(seg):
+            return [seg]
+        logger.debug("散段标签块本身不可解析，已按纯文字转义（避免拖垮整轮）")
+        return [self._keep_text_parseable(seg)]
 
     def _root_blocks_only(self, seg: str) -> list:
         """只取散段里的已注册 root 标签块（其余内容丢弃），保持原顺序。"""
@@ -1414,7 +1439,7 @@ class XmlTagFixerPlugin(BasePlugin):
             return []
         out = []
         for is_block, text in self._partition_stray_segment(seg):
-            if not is_block:
+            if not is_block or not self._is_parseable(text):
                 continue
             m = self._STRAY_SINGLE_BLOCK_RE.match(text)
             tag = (m.group(1) or m.group(2)) if m else None
@@ -1439,7 +1464,7 @@ class XmlTagFixerPlugin(BasePlugin):
             return self._apply_stray_text_policy(seg, meta)
         out = []
         for is_block, text in pieces:
-            if is_block:
+            if is_block and self._is_parseable(text):
                 out.append(text)
                 continue
             bare = text.strip()
@@ -1465,12 +1490,12 @@ class XmlTagFixerPlugin(BasePlugin):
         tag = self._stray_block_tag(seg)
         if tag:
             if tag in self._registered_root_tags:
-                return [seg]
+                return self._passthrough_or_escape_block(seg)
             if tag in self._registered_msg_tags or tag in self.no_wrap_tags:
                 if self.fix_missing_msg:
                     return self._fix_single_msg(f"<msg>{seg}</msg>")
-                return [seg]
-            return [seg]
+                return self._passthrough_or_escape_block(seg)
+            return self._passthrough_or_escape_block(seg)
         if self.merge_marker_span_msgs and self._BBCODE_MARKER_RE.search(seg):
             # [xxx] 是折扇留穗等插件的跨消息协议标记，由「合并跨消息的 [xxx] 标记对」
             # 单独控制（默认开）；即使 fix_missing_msg 关闭也照旧补包（1.6 行为，可配置）。
@@ -1498,11 +1523,11 @@ class XmlTagFixerPlugin(BasePlugin):
             tag = m.group(1) or m.group(2)
             if tag in self._registered_root_tags:
                 # 原样透传但过一道裸字符转义：属性/内容里的裸 & 会把框架 ET 解析炸掉
-                return [self._escape_specials(seg)]
+                return self._passthrough_or_escape_block(self._escape_specials(seg))
             if tag in self._registered_msg_tags or tag in self.no_wrap_tags:
                 return self._fix_single_msg(f"<msg>{seg}</msg>")
             # 未注册：成对块内部已在前置保护转义；这里补上 attrs 与自闭合块的裸 &
-            return [self._escape_specials(seg)]
+            return self._passthrough_or_escape_block(self._escape_specials(seg))
         # 多块/文字混排：root 标签块留 root，其余按本开关语义包成消息
         return self._wrap_stray_preserving_roots(seg, prewrapped=True)
 
@@ -2385,10 +2410,11 @@ class XmlTagFixerPlugin(BasePlugin):
 
     def _fix_xml_core(self, xml_str: str, meta=None) -> str:
         orig_input = xml_str
+        input_parseable = self._is_parseable(xml_str)
         # ★ 结构保护无条件执行，不能受总开关影响：
         #   - 已可解析时跳过 _handle_unclosed_tail（合法 XML 不存在未闭合标签）
         #   - _protect_stray_blocks 防止 reasoning 里的草稿被当真消息
-        if not self._is_parseable(xml_str):
+        if not input_parseable:
             xml_str = self._handle_unclosed_tail(xml_str)
         xml_str = self._protect_stray_blocks(xml_str)
         xml_str = self._fix_double_brackets_safe(xml_str)
@@ -2424,8 +2450,10 @@ class XmlTagFixerPlugin(BasePlugin):
                     noop = False
                 fixed_blocks.extend(out_blocks)
 
-        # ★ 无命中字节保真：没有任何修复动作时原样返回（不改写块间空白/不重序列化）
-        if noop:
+        # ★ 无命中字节保真：没有任何修复动作时原样返回（不改写块间空白/不重序列化）。
+        #   但输入本身不可解析时绝不能走这条捷径 —— 段内 strip() 会吃掉
+        #   \x0b/\x0c 这类非法字符，逐段比较看不出差异，原样返回会拖垮整轮。
+        if noop and input_parseable:
             if not any(self._block_may_have_debris(b) for b in fixed_blocks):
                 return orig_input
             cleaned_blocks = self._clean_orphan_debris_blocks(fixed_blocks)
@@ -2471,6 +2499,15 @@ class XmlTagFixerPlugin(BasePlugin):
     async def on_llm_response(self, event: KiraMessageBatchEvent, resp: LLMResponse):
         if not self.enabled:
             return
+        # 子代理交付文本不是 IM 输出契约：市场 `subagent` 插件会把子代理事件
+        # 广播到 ON_LLM_RESPONSE（带真实 sid），若照样改写会把子代理正文里的
+        # `<`/`&`/`<file>` 转义搬动。该插件自带显式标记，按其约定直接跳过。
+        try:
+            extra = getattr(event, "extra", None) or {}
+            if getattr(event, "is_subagent_stub", False) or extra.get("_subagent_stub"):
+                return
+        except Exception:
+            pass
         try:
             sid = getattr(event, "sid", None)
             if sid is not None:

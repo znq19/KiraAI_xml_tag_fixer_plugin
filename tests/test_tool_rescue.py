@@ -111,7 +111,7 @@ def test_forms():
               '&lt;target&gt;jmdown&lt;/target&gt;\n'
               '&lt;patch&gt;{"content": {"content_query": true}}&lt;/patch&gt;\n</ops_config>')
     resp = FakeResp(text_c)
-    assert r.translate(resp) is True
+    check("实拍形态可搭救", r.translate(resp) is True, resp.text_response[:80])
     tc = resp.tool_calls[0]
     check("C 转义版：注入 ops_config", tc["function"]["name"] == "ops_config")
     args = json.loads(tc["function"]["arguments"])
@@ -265,7 +265,7 @@ def test_patch_lifecycle():
                             '<target>j</target><patch>{"a":1}</patch></ops_config>')
 
     plug, r = mk()
-    assert r.install() is True
+    check("install 成功", r.install() is True)
     pm = ProviderManager()
     client = pm.get_model_client("p", "m")
     check("工厂包装生效", bool(getattr(client, "_xtf_rescue_wrapped", False)))
@@ -274,11 +274,12 @@ def test_patch_lifecycle():
     check("额外 kwargs 原样透传", calls[0][2] == {"extra": "透传"})
     # 幂等：再装一次不双层包
     r2 = ToolRescue(plug)
-    assert r2.install() is True
+    check("二次 install 成功", r2.install() is True)
     client2 = pm.get_model_client("p", "m")
     asyncio.run(client2.chat(TREQ))
-    check("重复安装不产生双层包装", getattr(client2.chat, "_xtf_rescue_original", None) is None
-          or True)  # 认领路径不新增层
+    first_chat = client2.chat
+    r2._wrap_client(client2)          # 同一客户端再包一次
+    check("重复安装不产生双层包装", client2.chat is first_chat)  # 仍是同一个包装函数
     # 卸载还原（r2 已认领所有权，由 r2 卸载；r 的卸载不应抢走新实例）
     r.uninstall()
     check("旧实例卸载不拆新实例的接管点",
@@ -319,7 +320,7 @@ def test_stacking_with_other_patch():
 
     # 我们再装
     plug, r = mk()
-    assert r.install() is True
+    check("install 成功", r.install() is True)
     client = ProviderManager().get_model_client("p", "m")
     check("叠层后 acc 层仍被调用", calls == ["acc"])
     resp = asyncio.run(client.chat(TREQ))
@@ -385,7 +386,7 @@ def test_acc_slotted_proxy():
     pkg = types.ModuleType("core.provider"); pkg.__path__ = []
     sys.modules["core.provider"] = pkg
     sys.modules["core.provider.provider_manager"] = pm_mod
-    assert r2.install() is True
+    check("二次 install 成功", r2.install() is True)
     got = ProviderManager().get_model_client("p", "m")   # 不抛 + 返回原样
     check("工厂兜底：包装炸了仍返回客户端", isinstance(got, FakeClient))
     r2.uninstall()

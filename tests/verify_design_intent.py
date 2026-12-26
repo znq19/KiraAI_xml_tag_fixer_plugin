@@ -23,8 +23,7 @@ import sys
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-if os.path.isdir('/tmp/h'):
-    sys.path.append('/tmp/h')   # 本地 harness（提供 core.* 桩模块；不能遮住插件 main）
+# 不再兜底引入桩包：缺真框架时必须显式失败，避免"桩上全绿"的假通过
 from main import XmlTagFixerPlugin
 
 PASS = 0
@@ -105,7 +104,7 @@ v = "".join(ET.fromstring("<root>" + out + "</root>").itertext())
 ck("D6 围栏代码逐字保留", "<foo>bar</foo>" in v, repr(v))
 out = P().fix_xml("<msg><text>```\nx < y && z\n```\n</text></msg>")
 v = "".join(ET.fromstring("<root>" + out + "</root>").itertext())
-ck("D6 围栏内不转义语义变了但显示一致", "<foo>" not in v or True)
+ck("D6 围栏内显示文本与原文一致", "x < y && z" in v, repr(v))
 ck("D6 围栏内 < 保留", "x < y" in v, repr(v))
 
 # D7 语音拆分
@@ -133,6 +132,13 @@ raw = "<msg><text>看 &lt;b&gt; 标签</text></msg>"
 o1 = P({"fallback_strip_tags": True}).fix_xml(raw)
 o2 = P({"fallback_strip_tags": False}).fix_xml(raw)
 ck("D9 开关两侧都可解析", okf(o1) and okf(o2), f"{o1!r} / {o2!r}")
+# 破损输入：开=剥壳只留干净文本，关=整段转义逐字保真 ⇒ 两侧必须真的有差异
+raw_broken = "<msg><text>a<foo>b</foo>c</text>"     # 未闭合 msg
+b1 = P({"fallback_strip_tags": True}).fix_xml(raw_broken)
+b2 = P({"fallback_strip_tags": False}).fix_xml(raw_broken)
+ck("D9 开关两侧行为不同（不是空开关）", b1 != b2, f"{b1!r} / {b2!r}")
+ck("D9 开启时不出现裸 <foo> 结构", "<foo>" not in b1, b1)
+ck("D9 关闭时逐字保留原文标记", "<foo>" in b2 or "&lt;foo&gt;" in b2, b2)
 
 # D10 strip_reasoning_block 关（1.7.0：默认不自动包消息，裸文本按 stray_text_policy 保留）
 o = P({"strip_reasoning_block": False}).fix_xml("开场白<msg><text>hi</text></msg>")

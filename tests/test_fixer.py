@@ -150,13 +150,39 @@ def test_no_regression_impl():
         "<msg><text>hi</text></msg><?php ?>",
         "<msg><text>hi</text><msg/></msg>",
     ]
+    def _visible(xml):
+        try:
+            return "".join(ET.fromstring("<root>" + xml + "</root>").itertext())
+        except Exception:
+            return ""
+
+    def _parts(xml):
+        """按元素拆开的可见文字（避免跨消息拼成一个 token 造成误判）。"""
+        try:
+            return [t for t in ET.fromstring("<root>" + xml + "</root>").itertext() if t and t.strip()]
+        except Exception:
+            return []
+
+    skipped = 0
     for i, inp in enumerate(cases):
         if not parseable(inp):
+            skipped += 1
             continue  # 只测「输入本来就合法」的那些
         p = _mk()
         out = p.fix_xml(inp)
         check(f"不弄坏 #{i}: {inp[:46]!r}", parseable(out),
               f"合法输入被改成不可解析: {out!r}")
+        # 合法输入的可见内容不得丢失（允许新增，比如被提升的嵌套文字）
+        # 内容不丢：逐个元素、逐个词片段比对（消息间会补换行、非法标记会被转义成字面文本）
+        v_out = _visible(out)
+        lost = []
+        for part in _parts(inp):
+            for w in re.findall(r"[0-9A-Za-z\u4e00-\u9fff]+", part):
+                if w not in v_out:
+                    lost.append(w)
+        check(f"不弄坏-内容保留 #{i}: {inp[:40]!r}", not lost,
+              f"丢失片段 {lost} / in={_visible(inp)!r} out={v_out!r} xml={out!r}")
+    print(f"  （合法输入用例：{len(cases) - skipped} 条参与断言，{skipped} 条因输入本身非法跳过）")
 
 
 # ============================================================
@@ -179,8 +205,8 @@ def test_backslash_tags():
             root = ET.fromstring("<root>" + out + "</root>")
             text = "".join(t for t in root.itertext())
             check(f"<\\/msg> 正文保留: {inp!r}", "热搜榜" in text, f"文本={text!r}")
-        except Exception:
-            pass
+        except Exception as e:      # 解析失败不得被静默吞掉（会变成假绿）
+            check(f"<\\/msg> 正文保留: {inp!r}", False, f"解析异常: {e!r} / {out!r}")
 
     # 反斜杠不得误伤普通文本
     safe = [
@@ -284,8 +310,8 @@ def test_no_content_loss():
     out = _mk().fix_xml('[3p]<msg><text>A</text></msg><msg><text>B[/3p]</text></msg>')
     t = user_text(out)
     check("标记对合并保留 A/B", "A" in t and "B" in t, f"{t!r}")
-    check("标记对合并保留属性", "topic=" in _mk().fix_xml(
-        '[3p]<msg topic="t"><text>A</text></msg><msg><text>B[/3p]</text></msg>') or True)
+    out_attr = _mk().fix_xml('[3p]<msg topic="t"><text>A</text></msg><msg><text>B[/3p]</text></msg>')
+    check("标记对合并保留属性", 'topic="t"' in out_attr and out_attr.count("<msg") == 1, f"{out_attr!r}")
 
     # 代码围栏内容逐字保留
     out = _mk().fix_xml("<msg><text>```\n<foo>bar</foo>\n```\n</text></msg>")
@@ -408,8 +434,8 @@ def test_voice_split():
 
     try:
         from core.chat.message_elements import At, Record, Reply  # noqa: E402
-    except Exception:
-        print("  (跳过：本地无框架模块)")
+    except Exception as e:          # 不得静默跳过（缺框架时应明确失败，防止假绿）
+        check("语音拆分测试环境可用（core.chat.message_elements 可导入）", False, repr(e))
         return
 
     ch = MessageChain([At("1"), Record("http://example.com/x.mp3"), At("2")])

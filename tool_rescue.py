@@ -161,6 +161,55 @@ def _has_any_candidate(text: str, known_tools=None) -> bool:
     return _known_tool_hit(text, known_tools or ())
 
 
+def _request_tool_container(request):
+    """取本次请求实际提供的工具容器（tool_set 或 tools 列表）；取不到返回 None。"""
+    if request is None:
+        return None
+    try:
+        ts = getattr(request, "tool_set", None)
+        if ts is not None:
+            tools = getattr(ts, "tools", None)
+            if tools:
+                return ts
+        tl = getattr(request, "tools", None)
+        if isinstance(tl, (list, tuple)) and tl:
+            return tl
+    except Exception:
+        return None
+    return None
+
+
+def _request_tool_names(container) -> set:
+    """从请求工具容器里取工具名集合；取不到返回空集（调用方回退全局）。"""
+    names = set()
+    if container is None:
+        return names
+    try:
+        tools = getattr(container, "tools", None)
+        if tools is None and isinstance(container, (list, tuple, dict)):
+            tools = container
+        if isinstance(tools, dict):
+            names |= set(tools.keys())
+            for t in tools.values():
+                n = getattr(t, "name", None)
+                if n:
+                    names.add(n)
+        else:
+            for t in tools:
+                if isinstance(t, dict):
+                    fn = t.get("function") or {}
+                    n = fn.get("name") if isinstance(fn, dict) else None
+                    if n:
+                        names.add(n)
+                else:
+                    n = getattr(t, "name", None)
+                    if n:
+                        names.add(n)
+    except Exception:
+        return set()
+    return names
+
+
 def _request_has_tools(request) -> bool:
     """请求级闸门：这次调用真的带工具才做搭救（摘要/决策等直调不碰）。"""
     try:
@@ -317,6 +366,8 @@ class ToolRescue:
         self._installed = False
         self._terminated = False
         self._wrapped_clients: list[dict[str, Any]] = []
+        #: 本次 translate 生效的请求级工具容器（None=回退全局工具表）
+        self._req_tools = None
 
     # ───────────────────────────── 安装 / 卸载 ─────────────────────────────
     def install(self) -> bool:
@@ -422,7 +473,7 @@ class ToolRescue:
             return
         for rec in self._wrapped_clients:
             ref = rec.get("client")
-            client = ref() if ref is not None else None
+            client = ref() if ref is not None else rec.get("client_strong")
             if client is None:
                 continue
             wrapper = self._rec_callable(rec, "wrapper")
@@ -499,7 +550,7 @@ class ToolRescue:
                 # 请求级闸门：这次调用真的带了工具才做搭救（直调场景：摘要/决策等）
                 # ⇒ 文本里的工具形状块不是调用尝试 ⇒ 不动（防直调内容被误剥丢文）
                 if getattr(active.plugin, "enabled", True) and _request_has_tools(request):
-                    active.translate(resp)
+                    active.translate(resp, request)
             except Exception:
                 # 搭救失败绝不影响原响应
                 logger.exception("[xml_tag_fixer] 工具搭救翻译异常（已忽略，原样放行）")
@@ -522,9 +573,9 @@ class ToolRescue:
             client_ref = weakref.ref(target)
         except TypeError:
             client_ref = None
+        wrapper_ref, wrapper_strong = self._weak_or_strong(chat_rescued)
+        original_ref, original_strong = self._weak_or_strong(original)
         if client_ref is not None:
-            wrapper_ref, wrapper_strong = self._weak_or_strong(chat_rescued)
-            original_ref, original_strong = self._weak_or_strong(original)
             self._wrapped_clients.append({
                 "client": client_ref,
                 "wrapper_wref": wrapper_ref, "wrapper": wrapper_strong,
@@ -536,17 +587,40 @@ class ToolRescue:
                     rec for rec in self._wrapped_clients
                     if rec.get("client") is not None and rec["client"]() is not None
                 ]
+        else:
+            # 极少数客户端不可弱引用（`__slots__` 无 `__weakref__`）：只能强引用记账，
+            # 否则 uninstall 后包装永久残留。数量受客户端数量约束（框架按 key 缓存）。
+            self._wrapped_clients.append({
+                "client": None, "client_strong": target,
+                "wrapper_wref": wrapper_ref, "wrapper": wrapper_strong,
+                "original_wref": original_ref, "original": original_strong,
+            })
         return client
 
     # ───────────────────────────── 翻译主入口 ─────────────────────────────
-    def translate(self, resp) -> bool:
+    def translate(self, resp, request=None) -> bool:
         """若响应文本里有「文本形态的工具调用」→ 剥掉并注入合成 tool_calls。
-        返回是否有注入。resp 就地修改（它是刚产出的新对象）。"""
+        返回是否有注入。resp 就地修改（它是刚产出的新对象）。
+
+        传 request 时只搭救**本次请求实际提供的工具**（子代理/按会话过滤工具集
+        的场景下，全局工具名可能根本不在该请求的工具列表里，注入会执行失败）。
+        """
         if resp is None:
             return False
         text = getattr(resp, "text_response", None) or ""
         if not text:
             return False
+        prev = self._req_tools
+        # 只有当请求里能解析出**明确的工具名集合**时才按请求收紧；
+        # 拿不到名字（老接口/桩请求）就回退全局工具表，保持原有搭救能力。
+        container = _request_tool_container(request)
+        self._req_tools = container if _request_tool_names(container) else None
+        try:
+            return self._translate_inner(resp, text)
+        finally:
+            self._req_tools = prev
+
+    def _translate_inner(self, resp, text) -> bool:
         names = self._tool_names()
         if names and not _has_any_candidate(text, names):
             return False
@@ -568,9 +642,12 @@ class ToolRescue:
         return True
 
     def _tool_names(self) -> set:
+        req_names = _request_tool_names(self._req_tools)
+        if req_names:
+            return req_names
         try:
             tm = getattr(self.plugin.ctx, "tool_mgr", None)
-            ts = getattr(tm, "tool_set", None)
+            ts = getattr(self._req_tools, "tools", None) and self._req_tools or getattr(tm, "tool_set", None)
             tools = getattr(ts, "tools", None) or []
             if isinstance(tools, dict):
                 names = set(tools.keys())
@@ -838,12 +915,17 @@ class ToolRescue:
     def _tool_known(self, name: str) -> bool:
         if name in (self.plugin.rescue_deny or []):
             return False
-        ts = getattr(self.plugin.ctx, "tool_mgr", None)
-        tool_set = getattr(ts, "tool_set", None)
-        if tool_set is None:
+        # 请求级优先：只认这次请求真给了模型的工具（子代理/过滤工具集场景）
+        container = self._req_tools
+        if container is None:
+            tm = getattr(self.plugin.ctx, "tool_mgr", None)
+            container = getattr(tm, "tool_set", None)
+        if container is None:
             return False
         try:
-            return name in tool_set
+            if isinstance(container, (list, tuple, dict)):
+                return name in _request_tool_names(container)
+            return name in container
         except Exception:
             return False
 
@@ -870,9 +952,19 @@ class ToolRescue:
 
     def _schema_of(self, name: str) -> Optional[dict]:
         try:
-            tool = self.plugin.ctx.tool_mgr.tool_set.get(name)
-            schema = tool.get_schema() if hasattr(tool, "get_schema") else None
-            return (schema or {}).get("parameters") or {}
+            container = self._req_tools
+            if container is None:
+                container = self.plugin.ctx.tool_mgr.tool_set
+            getter = getattr(container, "get", None)
+            tool = getter(name) if callable(getter) else None
+            if tool is None and isinstance(container, dict):
+                tool = container.get(name)
+            schema = tool.get_schema() if hasattr(tool, "get_schema") else (
+                tool if isinstance(tool, dict) else None)
+            if isinstance(schema, dict) and "parameters" not in schema and "name" in schema:
+                schema = schema.get("function") or schema
+            params = (schema or {}).get("parameters") if isinstance(schema, dict) else None
+            return params or (schema if isinstance(schema, dict) and schema.get("type") == "object" else {})
         except Exception:
             return {}
 

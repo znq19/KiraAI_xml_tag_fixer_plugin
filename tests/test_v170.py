@@ -457,6 +457,121 @@ for label in ("图2 残引号", "图3 缺闭合", "图1 Harmony", "未闭合 rea
     check(f"原文本会触发内置修复（对照）：{label}",
           would_trigger_builtin_repair(BUILTIN_CASES[label]), repr(BUILTIN_CASES[label][:60]))
 
+# ── 6c2. 二轮硬审计修复：不可解析兜底 / 引号内 /> / keep 不凭空新增消息 ──
+P0_CASES = [
+    ("strip 下纯残片", {"strip_reasoning_block": True},
+     '</reasoning><record url="a"/><at user_id="1"/>'),
+    ("strip 下 msg 残片", {"strip_reasoning_block": True}, '</msg><at user_id="1"/>'),
+    ("fixmsg 下 text 残片", {"fix_missing_msg": True}, '</text> <at user_id="1"/>'),
+    ("strip 下控制字符+自闭合", {"strip_reasoning_block": True}, "\x03\n<record url=\"a\"/>"),
+]
+for label, cfg, raw in P0_CASES:
+    pr = plugin(cfg)
+    pr._registered_msg_tags = {"text", "at", "record"}
+    pr._registered_root_tags = {"ignore"}
+    out = pr.fix_xml(raw)
+    check(f"兜底不返回未转义原段：{label}", parseable(out), repr(out))
+    check(f"兜底不凭空造消息：{label}", "<msg" not in out, repr(out))
+
+pq = plugin()
+pq._registered_msg_tags = {"text", "at", "record"}
+pq._registered_root_tags = {"ignore"}
+raw_q = '<msg><text>x</text></msg>\n<record url="a/>b"/>\nA & B'
+out_q = pq.fix_xml(raw_q)
+check("引号内的 /> 不被当成自闭合（内容不丢）",
+      'url="a/>b"' in out_q and "A &amp; B" in out_q and parseable(out_q), repr(out_q))
+raw_q2 = '前言\n<record x="1">a</record<msg><text>真</text></msg>'
+out_q2 = pq.fix_xml(raw_q2)
+check("keep 默认不因混排残片凭空新增消息", out_q2.count("<msg") == 0 or "真" in out_q2, repr(out_q2))
+check("keep 默认残片段不产生新 msg", "<msg><text>a" not in out_q2 and parseable(out_q2), repr(out_q2))
+
+# ── 6c3. 单块识别必须整段 + 透传前必须可解析 ──
+ps = plugin()
+ps._registered_msg_tags = {"text", "at", "record"}
+ps._registered_root_tags = {"ignore"}
+check("多块混排不再被误判为单个标签块",
+      ps._stray_block_tag("<ignore>i</ignore></text><ignore>i</ignore>") is None,
+      ps._stray_block_tag("<ignore>i</ignore></text><ignore>i</ignore>"))
+check("真单块仍被识别", ps._stray_block_tag("<ignore>i</ignore>") == "ignore")
+check("真自闭合单块仍被识别", ps._stray_block_tag('<record url="a"/>') == "record")
+for raw in ("<ignore>i</ignore></text><ignore>i</ignore>",
+            "<text></reasoning></text>",
+            '<text><media_ids>["i1"]</media_ids><x</text><msg/>',
+            "<msg/><msg/><at>1</at></x><at>1</at>",
+            "<ignore>i</ignore><<!--c--><at>1</at>&lt;/use&gt;"):
+    out = ps.fix_xml(raw)
+    check(f"病态混排输出可解析：{raw[:26]!r}", parseable(out), repr(out))
+for cfg in ({"fix_missing_msg": True}, {"strip_reasoning_block": True},
+            {"stray_text_policy": "drop"}, {"fallback_strip_tags": False}):
+    px = plugin(cfg)
+    px._registered_msg_tags = {"text", "at", "record"}
+    px._registered_root_tags = {"ignore"}
+    for raw in ("<ignore>i</ignore></text><ignore>i</ignore>",
+                '<text><media_ids>["i1"]</media_ids><x</text><msg/>',
+                '<read_media">\n<media_ids>["i1"]</media_ids></x>'):
+        o = px.fix_xml(raw)
+        check(f"配置 {list(cfg)} 病态输入可解析", parseable(o), repr(o[:70]))
+
+# ── 6c4. 二轮实机审计修复：subagent stub / 请求级工具闸门 / 域名清空 / noop ──
+STUB_RAW = '任务结果：共 3 项\n- a < b\n- JSON {"k": "v"} & 其他'
+
+
+class _StubEvent:
+    sid = "qq:gm:1"
+    is_subagent_stub = True
+    extra = {}
+
+class _RealEvent:
+    sid = "qq:gm:1"
+    extra = {}
+
+async def _stub_probe():
+    pz = plugin()
+    pz._registered_msg_tags = {"text"}
+    r1 = types.SimpleNamespace(text_response=STUB_RAW, tool_calls=[], reasoning_content="")
+    await pz.on_llm_response(_StubEvent(), r1)
+    r2 = types.SimpleNamespace(text_response=STUB_RAW, tool_calls=[], reasoning_content="")
+    await pz.on_llm_response(_RealEvent(), r2)
+    return r1.text_response, r2.text_response
+
+STUB_RAW = '任务结果：共 3 项\n- a < b\n- JSON {"k": "v"} & 其他'
+stub_text, real_text = asyncio.run(_stub_probe())
+check("subagent stub 事件逐字节不改写", stub_text == STUB_RAW, repr(stub_text[:70]))
+check("普通事件仍做结构保护", parseable(real_text), repr(real_text[:70]))
+
+# 请求级工具闸门：全局有 read_media，但本次请求没给这个工具 ⇒ 不搭救
+pr, _r2 = mk_rescue()
+pr._registered_msg_tags = {"text"}
+pr._registered_root_tags = set()
+loose = '我看下\n\n<read_media">\n<media_ids>["i48531d96"]</media_ids>'
+resp_other = types.SimpleNamespace(text_response=loose, tool_calls=[], reasoning_content="")
+req_other = types.SimpleNamespace(tools=None, tool_set=FakeToolSet([
+    FakeTool("qzone_publish", {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]})]))
+check("请求未提供该工具时不搭救", _r2.translate(resp_other, req_other) is False
+      and "read_media" in resp_other.text_response, resp_other.text_response[:80])
+resp_same = types.SimpleNamespace(text_response=loose, tool_calls=[], reasoning_content="")
+req_same = types.SimpleNamespace(tools=None, tool_set=pr.ctx.tool_mgr.tool_set)
+check("请求提供了该工具时正常搭救", _r2.translate(resp_same, req_same) is True
+      and bool(resp_same.tool_calls), resp_same.tool_calls)
+
+# text_at_exclude_domains 显式清空被尊重（不再偷偷回退默认表）
+pe = XmlTagFixerPlugin(None, {"enabled": True, "convert_text_at_to_tag": True,
+                              "text_at_exclude_domains": []})
+pe._registered_msg_tags = {"text"}
+out_e = pe.fix_xml("<msg><text>联系 @123456.com 可以吗</text></msg>")
+check("清空邮箱域名后 @数字.域名 也会转 at", "<at>123456</at>" in out_e, repr(out_e))
+pd = XmlTagFixerPlugin(None, {"enabled": True, "convert_text_at_to_tag": True})
+pd._registered_msg_tags = {"text"}
+out_d = pd.fix_xml("<msg><text>联系 @123456.com 可以吗</text></msg>")
+check("默认域名表仍保护邮箱", "<at>123456</at>" not in out_d, repr(out_d))
+
+# 输入本身不可解析时不得走 noop 原样返回（strip 会吃掉 \x0b/\x0c 造成漏判）
+pn = plugin()
+pn._registered_msg_tags = {"text"}
+for raw in ("\x0b散段", "散\x0c", "散\x03段"):
+    o = pn.fix_xml(raw)
+    check(f"非法控制字符不走 noop：{raw!r}", parseable(o), repr(o))
+
 # ── 6d. 硬审计修复项回归 ──
 # D1 开启补 msg / 处理散段时，多块散段里的 root 标签仍留在 root
 for cfg in ({"fix_missing_msg": True}, {"strip_reasoning_block": True}):

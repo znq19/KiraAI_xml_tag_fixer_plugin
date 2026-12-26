@@ -21,8 +21,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-if os.path.isdir('/tmp/h'):
-    sys.path.append('/tmp/h')   # 本地 harness（不能遮住插件 main）
+# 不再兜底引入桩包：缺真框架时显式失败，避免假通过
 
 from main import (migrate_config_once, _MIGRATION_KEY, _STRIP_KEY,
                   _MIGRATION_VERSION, XmlTagFixerPlugin)
