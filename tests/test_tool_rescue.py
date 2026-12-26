@@ -448,6 +448,88 @@ def test_defaults_off():
     check("默认配置下 _rescue 为 None", getattr(inst, "_rescue", None) is None)
 
 
+def _orig_cell(patch):
+    names = list(getattr(getattr(patch, "__code__", None), "co_freevars", ()) or ())
+    if "original" not in names:
+        return None
+    return (patch.__closure__ or ())[names.index("original")]
+
+
+def test_wraps_copied_marks_and_prune():
+    """functools.wraps 会把本插件补丁的标记属性复制到别人的 guard 上：
+    卸载时不能把别人的 guard 当成自己的补丁去"还原"；prune 能跳过已终止的
+    加速器 guard（纯透传层）。"""
+    print("\n## 9) wraps 复制的标记 / 死层跳过（prune）")
+    import functools
+    pm_mod = types.ModuleType("core.provider.provider_manager")
+
+    class ProviderManager:
+        def get_model_client(self, provider_id, model_id, model_type=None):
+            return FakeClient()
+
+    pm_mod.ProviderManager = ProviderManager
+    pkg = types.ModuleType("core.provider"); pkg.__path__ = []
+    sys.modules["core.provider"] = pkg
+    sys.modules["core.provider.provider_manager"] = pm_mod
+
+    class FakeClient:
+        async def chat(self, request, *a, **k):
+            return FakeResp('<msg><text>好</text></msg>\n<ops_config><domain>plugin</domain>'
+                            '<target>j</target><patch>{"a":1}</patch></ops_config>')
+
+    base = ProviderManager.get_model_client
+    plug, r = mk()
+    check("9.1 install 成功", r.install() is True)
+    patch = ProviderManager.get_model_client
+    check("9.2 _is_own_patch 认得出自己的补丁", ToolRescue._is_own_patch(patch) is True)
+
+    # 模拟加速器 guard：functools.wraps(我们的补丁) → 标记被复制走
+    def acc_guard(p_self, *a, **k):
+        return patch(p_self, *a, **k)
+    acc_guard = functools.wraps(patch)(acc_guard)
+    acc_guard.__kira_accel__ = True
+    acc_guard.__kira_accel_original__ = patch
+    dead_acc = types.SimpleNamespace(_terminated=False)
+    acc_guard.__kira_accel_owner__ = dead_acc
+    ProviderManager.get_model_client = acc_guard
+    check("9.3 wraps 复制了 _xtf_rescue_patch 标记（场景成立）",
+          bool(getattr(acc_guard, "_xtf_rescue_patch", False)))
+    check("9.4 _is_own_patch 不把别人的 guard 当自己", ToolRescue._is_own_patch(acc_guard) is False)
+
+    # 卸载：不能把别人的 guard 卸掉（旧实现会还原成 patch 的 original）
+    r.uninstall()
+    check("9.5 卸载不误拆别人的 guard（仍是 acc_guard）",
+          ProviderManager.get_model_client is acc_guard)
+    ProviderManager.get_model_client = base
+
+    # prune：本补丁闭包 original 指向「已终止的 acc guard」→ 跳到它的内层
+    dead_owner = types.SimpleNamespace(_terminated=True)
+
+    def acc_guard_dead(p_self, *a, **k):
+        return base(p_self, *a, **k)
+    acc_guard_dead.__kira_accel__ = True
+    acc_guard_dead.__kira_accel_original__ = base
+    acc_guard_dead.__kira_accel_owner__ = dead_owner
+    ProviderManager.get_model_client = acc_guard_dead
+    plug2, r2 = mk()
+    r2.install()
+    patch2 = ProviderManager.get_model_client
+    cell = _orig_cell(patch2)
+    check("9.6 装好后闭包 original 是那层死 guard", cell.cell_contents is acc_guard_dead)
+    changed = r2.prune_dead_acc_guard()
+    check("9.7 prune 报告已清理", changed is True)
+    check("9.8 闭包 original 已跳到内层（跳过死层）", cell.cell_contents is base,
+          getattr(cell.cell_contents, "__qualname__", cell.cell_contents))
+    check("9.9 属性 _xtf_rescue_original 同步", getattr(patch2, "_xtf_rescue_original", None) is base)
+    # prune 之后仍能正常搭救
+    c = ProviderManager().get_model_client("p", "m")
+    resp = asyncio.run(c.chat(TREQ))
+    check("9.10 prune 后搭救照常", bool(resp.tool_calls))
+    check("9.11 再 prune 一次是 no-op", r2.prune_dead_acc_guard() is False)
+    r2.uninstall()
+    ProviderManager.get_model_client = base
+
+
 def main():
     test_forms()
     test_false_positives()
@@ -456,6 +538,7 @@ def main():
     test_dedup()
     test_patch_lifecycle()
     test_stacking_with_other_patch()
+    test_wraps_copied_marks_and_prune()
     test_acc_slotted_proxy()
     test_failure_isolation()
     test_defaults_off()

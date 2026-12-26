@@ -380,6 +380,21 @@ class ToolRescue:
         self._wrapped_clients: list[dict[str, Any]] = []
 
     # ───────────────────────────── 安装 / 卸载 ─────────────────────────────
+    @staticmethod
+    def _is_own_patch(fn) -> bool:
+        """是不是「本插件装的 patched_get_model_client」。
+
+        functools.wraps 会把我们的标记属性复制到别的插件的包装上（加速器 guard
+        就是这样把 `_xtf_rescue_patch` / `_xtf_rescue_owner` 复制走的），只看标记
+        会把别人的 guard 当成自己的补丁 → 卸载时把别人的 guard 卸掉。这里改看
+        代码对象名（wraps 不会复制 __code__）。
+        """
+        try:
+            code = getattr(fn, "__code__", None)
+            return code is not None and getattr(code, "co_name", "") == "patched_get_model_client"
+        except Exception:
+            return False
+
     def install(self) -> bool:
         """包装 ProviderManager.get_model_client（探测式；两代签名一致）。"""
         global _ACTIVE_RESCUE
@@ -392,12 +407,13 @@ class ToolRescue:
             return False
         self._terminated = False
         current = ProviderManager.get_model_client
-        if getattr(current, self._MARK, False):
+        if self._is_own_patch(current):
             # 已装过（上次 terminate 没卸干净 / 热重载）：认领并把所有权转给本实例。
             # 旧补丁函数通过模块级 _ACTIVE_RESCUE 分派，不会继续使用旧配置。
             _ACTIVE_RESCUE = self
             try:
                 setattr(current, "_xtf_rescue_owner", self)
+                setattr(current, "_xtf_rescue_patch", True)
             except Exception:
                 pass
             self._patched_cls = ProviderManager
@@ -431,6 +447,193 @@ class ToolRescue:
         logger.info("[xml_tag_fixer] 工具调用搭救已接管（ProviderManager.get_model_client → chat 翻译层）")
         return True
 
+    @staticmethod
+    def _dead_layer_inner(fn):
+        """若 fn 是「已终止/已卸载的旧包装层」→ 返回它包的内层；否则 None。"""
+        try:
+            if ToolRescue._is_own_patch(fn):
+                owner = getattr(fn, "_xtf_rescue_owner", None)
+                if owner is None or getattr(owner, "_terminated", False):
+                    return getattr(fn, "_xtf_rescue_original", None)
+                return None
+            if getattr(fn, "__kira_accel__", False):
+                owner = getattr(fn, "__kira_accel_owner__", None)
+                if owner is None or getattr(owner, "_terminated", False):
+                    return (getattr(fn, "__kira_accel_original__", None)
+                            or getattr(fn, "__wrapped__", None))
+        except Exception:
+            return None
+        return None
+
+    def _splice_dead_layers(self, fn, depth: int = 0, seen=None):
+        """把包装函数闭包里「指向已终止旧层」的引用直接跳到其内层（纯透传层）。
+
+        加速器/本插件热重载时，旧 guard 或旧补丁可能被压在别人的闭包里（它们的
+        uninstall 因为「当前不是自己装的」而拒绝还原）。那些层对已终止实例是
+        透传（行为等价），但会滞留旧实例并让链越叠越长。这里沿闭包把指向死层的
+        引用改成指向其内层 —— 同一个函数对象被谁捕获都生效，不改行为。
+        """
+        if fn is None or depth > 8:
+            return fn
+        if seen is None:
+            seen = set()
+        if id(fn) in seen:
+            return fn
+        seen.add(id(fn))
+        inner = self._dead_layer_inner(fn)
+        if inner is not None and inner is not fn:
+            return self._splice_dead_layers(inner, depth + 1, seen)
+        closure = getattr(fn, "__closure__", None)
+        if not closure:
+            return fn
+        for cell in closure:
+            try:
+                val = cell.cell_contents
+            except ValueError:
+                continue
+            if not callable(val):
+                continue
+            if not (hasattr(val, "__code__") or hasattr(val, "__closure__")):
+                continue
+            new = self._splice_dead_layers(val, depth + 1, seen)
+            if new is not val:
+                try:
+                    cell.cell_contents = new
+                except Exception:
+                    continue
+                for attr in ("_xtf_rescue_original", "__kira_accel_original__", "__wrapped__"):
+                    try:
+                        if getattr(fn, attr, None) is val:
+                            setattr(fn, attr, new)
+                    except Exception:
+                        pass
+        return fn
+
+    def _splice_attr_refs(self, fn, depth: int = 0, seen=None) -> None:
+        """链上包装函数的属性（_xtf_rescue_original / __kira_accel_original__ /
+        __wrapped__）若还指着已终止旧层，同样跳到它的内层（与闭包一致）。"""
+        if fn is None or depth > 8:
+            return
+        if seen is None:
+            seen = set()
+        if id(fn) in seen:
+            return
+        seen.add(id(fn))
+        for attr in ("_xtf_rescue_original", "__kira_accel_original__", "__wrapped__"):
+            val = getattr(fn, attr, None)
+            if val is None or not callable(val):
+                continue
+            new = self._splice_dead_layers(val)
+            if new is not val:
+                try:
+                    setattr(fn, attr, new)
+                except Exception:
+                    pass
+                val = new
+            self._splice_attr_refs(val, depth + 1, seen)
+
+    def _fast_has_dead_layer(self):
+        """快检：属性链 / 本补丁闭包里有没有死层（常态几微秒）。"""
+        try:
+            from core.provider.provider_manager import ProviderManager as _PM
+            top0 = getattr(_PM, "get_model_client", None)
+            if top0 is None:
+                return False
+            cur0, seen0 = top0, set()
+            while cur0 is not None and id(cur0) not in seen0 and len(seen0) < 12:
+                seen0.add(id(cur0))
+                if self._dead_layer_inner(cur0) is not None:
+                    return True
+                cur0 = (getattr(cur0, "_xtf_rescue_original", None)
+                        or getattr(cur0, "__kira_accel_original__", None)
+                        or getattr(cur0, "__wrapped__", None))
+            pf0 = self._patch_func
+            cl0 = getattr(pf0, "__closure__", None) if pf0 is not None else None
+            code0 = getattr(pf0, "__code__", None) if pf0 is not None else None
+            if cl0 and code0 and "original" in code0.co_freevars:
+                try:
+                    v0 = cl0[code0.co_freevars.index("original")].cell_contents
+                    if self._dead_layer_inner(v0) is not None:
+                        return True
+                except Exception:
+                    pass
+            return False
+        except Exception:
+            return True      # 判断不了就走完整清理（安全侧）
+
+    def prune_dead_acc_guard(self, force: bool = False) -> bool:
+        """清理 get_model_client 链上「已终止旧实例留下的包装层」（加速器 / 本插件）。
+
+        场景：本插件比加速器晚加载时，我们的补丁在加速器 guard 之上。加速器
+        自己热重载时它的 uninstall 因为「当前不是自己装的」而拒绝还原，旧 acc
+        guard（绑定已终止旧实例）被夹在我们补丁下面；它的 `_stream_wrap_client`
+        对已终止实例是透传（行为等价），但会滞留 1 个旧加速器实例与 1 层包装。
+        这里把闭包里指向死层的引用跳到它的内层（透传层，跳过不改变行为）。
+        只有确认那一层是「已终止/已卸载」的旧层时才动，活跃层不碰。
+        """
+        if not force and not self._fast_has_dead_layer():
+            return False
+        changed = False
+        try:
+            pf = self._patch_func
+            if pf is not None:
+                code = getattr(pf, "__code__", None)
+                closure = getattr(pf, "__closure__", None)
+                if code is not None and closure:
+                    names = code.co_freevars
+                    if "original" in names and len(closure) == len(names):
+                        cell = closure[names.index("original")]
+                        try:
+                            start = cell.cell_contents
+                        except ValueError:
+                            start = None
+                        if start is not None:
+                            new = self._splice_dead_layers(start)
+                            if new is not start:
+                                cell.cell_contents = new
+                                try:
+                                    pf._xtf_rescue_original = new
+                                except Exception:
+                                    pass
+                                changed = True
+        except Exception:
+            logger.debug("[xml_tag_fixer] 清理旧补丁闭包跳过", exc_info=True)
+        try:
+            from core.provider.provider_manager import ProviderManager
+            top = getattr(ProviderManager, "get_model_client", None)
+            if top is not None:
+                before = top
+                new_top = self._splice_dead_layers(top)
+                if new_top is not before:
+                    ProviderManager.get_model_client = new_top
+                    changed = True
+                top = new_top
+                self._splice_attr_refs(top)   # 属性里的死引用也一并跳过
+                if getattr(top, "_xtf_rescue_original", None) is not None:
+                    changed = True
+                # 加速器 guard 是 functools.wraps 包出来的：它把本插件补丁的
+                # `_xtf_rescue_*` 属性整份复制走了（指向旧 rescue / 旧实例）。
+                # 加速器自己不读这些属性，删掉复制品可避免旧实例被它们滞留。
+                node, seen2 = top, set()
+                while node is not None and id(node) not in seen2 and len(seen2) < 12:
+                    seen2.add(id(node))
+                    if getattr(node, "__kira_accel__", False) and getattr(node, "_xtf_rescue_patch", False):
+                        for a in ("_xtf_rescue_patch", "_xtf_rescue_owner", "_xtf_rescue_original"):
+                            try:
+                                if hasattr(node, a):
+                                    delattr(node, a)
+                                    changed = True
+                            except Exception:
+                                pass
+                    node = (getattr(node, "__kira_accel_original__", None)
+                            or getattr(node, "__wrapped__", None)
+                            or getattr(node, "_xtf_rescue_original", None))
+        except Exception:
+            logger.debug("[xml_tag_fixer] 清理 get_model_client 死层跳过", exc_info=True)
+        if changed:
+            logger.info("[xml_tag_fixer] 已跳过加速器/旧补丁留下的失效包装层（纯透传层）")
+        return changed
+
     def uninstall(self) -> None:
         global _ACTIVE_RESCUE
         self._terminated = True
@@ -440,7 +643,7 @@ class ToolRescue:
         if cls is not None:
             current = getattr(cls, "get_model_client", None)
             if (
-                getattr(current, self._MARK, False)
+                self._is_own_patch(current)
                 and getattr(current, "_xtf_rescue_owner", None) is self
                 and _ACTIVE_RESCUE is None
             ):
@@ -455,11 +658,25 @@ class ToolRescue:
             try:
                 pf = getattr(self, "_patch_func", None)
                 for cand in (current, pf):
-                    if cand is not None and getattr(cand, "_xtf_rescue_owner", None) is self:
+                    if cand is not None and self._is_own_patch(cand) \
+                            and getattr(cand, "_xtf_rescue_owner", None) is self:
                         setattr(cand, "_xtf_rescue_owner", None)
+                        # 补丁已失效：标记摘掉（`_is_own_patch` 认的是代码对象名，
+                        # 不依赖这个属性），这样即便别的插件稍后把 class 属性还原
+                        # 到这份旧补丁，也不会被当成「还装着的补丁层」。
+                        try:
+                            setattr(cand, "_xtf_rescue_patch", False)
+                        except Exception:
+                            pass
             except Exception:
                 logger.debug("[xml_tag_fixer] 清理旧补丁 owner 失败（忽略）", exc_info=True)
         self._restore_wrapped_clients()
+        # 我们的补丁可能被别的插件（加速器 guard）包在闭包里没法用 class 属性还原：
+        # 就地把它从链上跳过（纯透传层），免得残留一层 / 滞留旧实例。
+        try:
+            self.prune_dead_acc_guard(force=True)
+        except Exception:
+            logger.debug("[xml_tag_fixer] 卸载后清理死层跳过", exc_info=True)
         self._patched_cls = None
         self._installed = False
 

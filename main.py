@@ -658,6 +658,12 @@ class XmlTagFixerPlugin(BasePlugin):
             except Exception:
                 logger.debug(f"[xml_tag_fixer] 流式协同挂接跳过: {attach.__name__}",
                              exc_info=True)
+        # 加速器自身重载可能留下 1 层已终止的 guard（被我们的补丁压着）→ 顺手清掉
+        try:
+            if self._rescue is not None:
+                self._rescue.prune_dead_acc_guard()
+        except Exception:
+            logger.debug("[xml_tag_fixer] 清理旧加速器 guard 层跳过", exc_info=True)
 
     def _try_revive_acc_wrapper(self, node, acc_ref=None) -> bool:
         """把「已终止旧实例」留下的本插件 acc 包装层就地复活：把闭包里的插件
