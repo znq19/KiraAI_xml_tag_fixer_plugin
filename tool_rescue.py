@@ -503,7 +503,7 @@ class ToolRescue:
                 if not (hasattr(val, "__code__") or hasattr(val, "__closure__")):
                     continue
                 new = self._splice_dead_layers(val, depth + 1, seen)
-                if new is not val:
+                if new is not val and new is not fn:
                     try:
                         cell.cell_contents = new
                     except Exception:
@@ -564,7 +564,7 @@ class ToolRescue:
 
     def _closure_has_dead(self, fn, depth: int = 0, seen=None) -> bool:
         """浅查闭包（最多 depth 3）里有没有死层引用（不修改任何东西）。"""
-        if fn is None or depth > 3:
+        if fn is None or depth > 5:
             return False
         closure = getattr(fn, "__closure__", None)
         if not closure:
@@ -595,7 +595,7 @@ class ToolRescue:
             if top0 is None:
                 return False
             queue, seen0 = [top0], set()
-            while queue and len(seen0) < 16:
+            while queue and len(seen0) < 32:
                 cur0 = queue.pop(0)
                 if id(cur0) in seen0:
                     continue
