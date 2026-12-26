@@ -26,8 +26,11 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from main import XmlTagFixerPlugin  # noqa: E402
 
-PRIORITY_HIGH = 50      # 本插件
-PRIORITY_MEDIUM = 0     # 内置 kira-ai 的 on_llm_resp
+from core.plugin import Priority          # 用框架真实枚举，不硬编码数值
+
+PRIORITY_HIGH = int(Priority.HIGH)        # 本插件 on_llm_response 的注册优先级
+PRIORITY_MEDIUM = int(Priority.MEDIUM)    # 内置 kira-ai 的 on_llm_resp（默认优先级）
+assert PRIORITY_HIGH > PRIORITY_MEDIUM, "本插件必须比内置 XML 修复钩子先跑"
 
 
 def slow_repair_would_run(xml_text: str) -> bool:

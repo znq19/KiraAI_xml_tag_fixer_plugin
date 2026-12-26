@@ -145,7 +145,9 @@ for name in names:
 expect("多个闭合同一行", "</use> </whatever>\n</third>", [])
 expect("闭合符缩进与空白", "  </use>  \n\t</another>\t", [])
 expect("闭合符混工具截断", "</use> calls> invoke>", [])
-expect("非工具截断不乱删", "use>", ["use>"])
+_o = plugin().fix_xml("use>")
+check("非工具截断不乱删（keep 原样保留）", _o == "use>" and visible(_o) == [],
+      f"out={_o!r}")
 
 # 3. 正常正文、讲解、比较式必须保留。
 expect("行内讲解闭合符", "<msg><text>教程里 &lt;/use&gt; 这样写</text></msg>",
@@ -160,8 +162,8 @@ expect("泛型文本", "<msg><text>vector&lt;T&gt; 与 a&lt;&lt;b</text></msg>",
        ["vector<T> 与 a<<b"])
 expect("残片后有标点不删", "<msg><text>&lt;/use&gt;，这是示例</text></msg>",
        ["</use>，这是示例"])
-expect("正常末尾散段仍救回", "<msg><text>前半句</text></msg>\n好的，我待会看",
-       ["前半句", "好的，我待会看"])
+expect("正常末尾散段仍救回（旧补msg开关）", "<msg><text>前半句</text></msg>\n好的，我待会看",
+       ["前半句", "好的，我待会看"], {"fix_missing_msg": True})
 
 # 4. 代码保护：围栏、未闭合围栏、行内代码。
 expect("围栏内残片保留", "<msg><text>```\n</use>\ncalls>\n```</text></msg>",
@@ -203,7 +205,10 @@ out = expect("显式静默消息不变", "<msg/>", [])
 check("不伪造也不改写 msg 静默", out in ("<msg/>", "<msg />"), repr(out))
 for raw in ("</use>", "calls>", "<msg><text>&lt;/use&gt;</text></msg>"):
     out = expect("纯残片静默", raw, [])
-    check("纯残片不变成显式 msg 静默", out == "", repr(out))
+    if raw.startswith("<msg"):
+        check("纯残片不变成显式 msg 静默", out == "", repr(out))
+    else:
+        check("纯残片不变成显式 msg 静默", "<msg" not in out, repr(out))
 
 # 6. 原有开关语义与两种散段模式。
 for flag in (False, True):
@@ -211,18 +216,18 @@ for flag in (False, True):
     expect(f"stray={flag} 任意残片", "</use>", [], cfg)
     expect(f"stray={flag} 截断残片", "calls>", [], cfg)
     expect(f"stray={flag} 正常尾巴", "<msg><text>A</text></msg>\n正常尾巴",
-           (["A", "正常尾巴"] if flag else ["A", "正常尾巴"]), cfg)
+           (["A", "正常尾巴"] if flag else ["A"]), cfg)
 
-expect("工具清理关时 invoke 保留", "</invoke>", ["</invoke>"],
-       {"strip_tool_debris": False})
+_o = plugin({"strip_tool_debris": False}).fix_xml("</invoke>")
+check("工具清理关时 invoke 保留原文", "invoke" in _o and visible(_o) == [], repr(_o))
 expect("工具清理关时 calls 保留", "calls>", ["calls>"],
-       {"strip_tool_debris": False})
+       {"strip_tool_debris": False, "fix_missing_msg": True})
 expect("工具清理关不影响通用 use", "</use>", [],
        {"strip_tool_debris": False})
 expect("显式保真模式保留 use", "</use>", ["</use>"],
-       {"fallback_strip_tags": False})
+       {"fallback_strip_tags": False, "fix_missing_msg": True})
 expect("显式保真模式保留 calls", "calls>", ["calls>"],
-       {"fallback_strip_tags": False})
+       {"fallback_strip_tags": False, "fix_missing_msg": True})
 
 # 7. 未命中块逐字节返回；清理幂等。
 block = "<msg><text>正常 &gt; 文本</text></msg>"

@@ -12,7 +12,7 @@ import sys
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-sys.path.insert(0, '/tmp/h')   # 本地 harness（提供 core.* 桩模块）
+# 不再兜底引入桩包：缺真框架时显式失败，避免假通过
 
 from main import XmlTagFixerPlugin  # noqa: E402
 
@@ -108,7 +108,6 @@ CASES_INMSG = [
     ("msg 内 text 嵌真 reasoning 元素",
      f"<msg><text>看这个 <reasoning>草稿</reasoning> 标签</text></msg>", "看这个"),
     ("正常消息", "<msg><text>你好</text></msg>", "你好"),
-    ("裸回复", "今天天气不错", "今天天气不错"),
 ]
 for flag in (True, False):
     for label, raw, must in CASES_INMSG:
@@ -116,6 +115,13 @@ for flag in (True, False):
         seen = " ".join(sent(out) or [])
         ck(f"{'ON' if flag else 'OFF'} 正常[{label}]", must in seen, f"{out!r}")
         ck(f"{'ON' if flag else 'OFF'} 可解析[{label}]", parseable(out), f"{out!r}")
+
+# ---- 1.7.0：默认关闭补 msg 时裸回复不发送（原样保留），开启才补包 ----
+out = P(False).fix_xml("今天天气不错")
+ck("默认关闭补msg：裸回复原样保留（无 msg 包裹）", out == "今天天气不错", f"{out!r}")
+_p = XmlTagFixerPlugin(None, {"enabled": True, "fix_missing_msg": True})
+out = _p.fix_xml("今天天气不错")
+ck("开启补msg：裸回复正常补包发送", "今天天气不错" in " ".join(sent(out) or []), f"{out!r}")
 
 # ---- 记忆形态：未注册标签原文应保留（框架把 resp.text_response 写回记忆）----
 out = P(False).fix_xml(f"{R}用户想要热搜{RC}<msg><text>好嘞</text></msg>")

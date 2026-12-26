@@ -1,6 +1,8 @@
 import json
 import re
+import weakref
 import xml.etree.ElementTree as ET
+from functools import lru_cache
 from typing import Optional
 from xml.sax.saxutils import escape as xml_escape, unescape as xml_unescape
 
@@ -8,7 +10,31 @@ from core.plugin import BasePlugin, logger, on, Priority
 from core.provider import LLMResponse
 from core.chat import MessageChain
 from core.chat.message_elements import At, Record, Reply
-from core.chat.message_utils import KiraMessageBatchEvent
+try:                                   # 仅用于类型标注；异常路径下不阻断插件加载
+    from core.chat.message_utils import KiraMessageBatchEvent
+except Exception:                      # pragma: no cover
+    KiraMessageBatchEvent = object
+
+# 全局标签注册表（一次性解析并缓存；解析失败缓存 None，不反复 import）
+_TAG_REGISTRY = False
+
+
+def _get_tag_registry():
+    """返回全局 tag_registry；不可用时返回 None。
+
+    ⚠ 只缓存**成功**结果：一次性 import 失败若被缓存成 None，本进程会永久失去
+      全局表兜底（core.tag 单独 reload 时也会拿到陈旧对象）。失败则下次重试。
+    """
+    global _TAG_REGISTRY
+    if _TAG_REGISTRY is not False:
+        return _TAG_REGISTRY
+    try:
+        from core.tag import tag_registry
+    except Exception:
+        return None
+    _TAG_REGISTRY = tag_registry
+    return tag_registry
+
 
 # 本插件的 plugin_id（= manifest.json 的 plugin_id = 配置文件名）
 PLUGIN_ID = "xml_tag_fixer"
@@ -27,6 +53,8 @@ _MSG_ANY_SEARCH_RE = re.compile(r"<msg(?:\s[^>]*?)?(/?)>|</msg\s*>")
 # 标签定界符修复：`<<msg`（首尖括号打重）与 `<\/msg>`（反斜杠转义）
 _DBL_ANGLE_RE = re.compile(r"<<(\w+)")
 _BACKSLASH_TAG_RE = re.compile(r"<\\(/?)([a-zA-Z][\w-]*)>")
+# 任意闭合标签（用于未闭合标签统计 / <msg> 深度前缀表）
+_CLOSE_ANY_TAG_RE = re.compile(r"</([A-Za-z][\w-]*)\s*>")
 
 # 最终可见文本里的孤儿残片：任意完整闭合标签，或工具协议特有的截断尾部。
 # 只在整行/整条完全由这些 token 组成时清理，绝不做行内替换。
@@ -59,6 +87,26 @@ _MIGRATION_VERSION = "1.5.1"
 _STRIP_KEY = "strip_reasoning_block"
 # v1.4.0 schema 的默认值（上游实测）。只有"当前值 == 这个"才迁移。
 _LEGACY_DEFAULT = True
+
+# 1.7.0 默认值迁移：
+#   - fix_missing_msg: true → false（避免裸文本/内心戏被自动包成消息）
+#   - tool_tag_rescue: false → true（统一工具搭救开关默认开启）
+_MIGRATION_KEY_170 = "_migrated_v170_defaults"
+_MIGRATION_VERSION_170 = "1.7.0"
+_FIX_MSG_KEY = "fix_missing_msg"
+_TOOL_RESCUE_KEY = "tool_tag_rescue"
+
+# 当前活跃的插件实例（热重载后旧闭包也按新实例分派；弱引用避免泄漏）
+_ACTIVE_PLUGIN_REF = None
+
+
+def _get_active_plugin(fallback=None):
+    """返回当前活跃插件实例；没有活跃实例时退回 fallback（旧实例）。"""
+    ref = _ACTIVE_PLUGIN_REF
+    inst = ref() if ref is not None else None
+    if inst is not None and not getattr(inst, "_terminated", False):
+        return inst
+    return fallback
 
 
 def _atomic_write_json(path, data) -> bool:
@@ -117,8 +165,6 @@ def migrate_config_once(config_path) -> Optional[str]:
       4. 写回后重新解析校验，确认配置仍完整可读
       5. 任何一步失败 → 放弃迁移，保持原文件不变
     """
-    import os
-
     cfg = _read_json(config_path)
     if cfg is None:
         # 文件不存在 = 全新安装，schema 默认值即 false，无需迁移
@@ -172,6 +218,61 @@ def migrate_config_once(config_path) -> Optional[str]:
     return action
 
 
+def migrate_config_v170(config_path) -> Optional[str]:
+    """1.7.0 默认值一次性迁移（幂等、原子写、失败不覆盖）。
+
+    迁移内容：
+      - fix_missing_msg：旧默认 true → false（不再自动把裸文本/内心戏补成消息）
+      - tool_tag_rescue：旧默认 false → true（统一工具搭救默认开启）
+
+    与 1.5.1 迁移一样，用一个显式 marker 保证只做一次；之后用户怎么改都不再干预。
+    """
+    cfg = _read_json(config_path)
+    if cfg is None:
+        return None
+    if _MIGRATION_KEY_170 in cfg:
+        return None
+
+    before = dict(cfg)
+    actions = []
+
+    cur_fix = cfg.get(_FIX_MSG_KEY, True)       # 旧 schema 默认 true
+    if cur_fix is not False:
+        cfg[_FIX_MSG_KEY] = False
+        actions.append("fix_missing_msg: true→false（默认不再自动补 <msg>，防止暴露内心戏）")
+    else:
+        actions.append("fix_missing_msg: 已是 false，保持")
+
+    cur_rescue = cfg.get(_TOOL_RESCUE_KEY, False)  # 旧 schema 默认 false
+    if cur_rescue is not True:
+        cfg[_TOOL_RESCUE_KEY] = True
+        actions.append("tool_tag_rescue: false→true（统一工具搭救默认开启）")
+    else:
+        actions.append("tool_tag_rescue: 已是 true，保持")
+
+    cfg[_MIGRATION_KEY_170] = _MIGRATION_VERSION_170
+
+    # 二次确认：除目标键与 marker 外不得改动其它配置
+    for k, v in before.items():
+        if k in (_FIX_MSG_KEY, _TOOL_RESCUE_KEY):
+            continue
+        if cfg.get(k) != v:
+            logger.error("[xml_tag_fixer] 1.7.0 迁移会改动其它键，已放弃")
+            return None
+
+    if not _atomic_write_json(config_path, cfg):
+        return None
+
+    check = _read_json(config_path)
+    if check is None or len(check) < len(before):
+        logger.error("[xml_tag_fixer] 1.7.0 迁移后校验失败（配置可能损坏），请手动检查")
+        return None
+
+    action = "；".join(actions)
+    logger.info(f"[xml_tag_fixer] 配置迁移 1.7.0：{action}")
+    return action
+
+
 class XmlTagFixerPlugin(BasePlugin):
     def __init__(self, ctx, cfg: dict):
         super().__init__(ctx, cfg)
@@ -182,7 +283,7 @@ class XmlTagFixerPlugin(BasePlugin):
         if self.wrap_mode not in ("blacklist", "whitelist"):
             logger.warning(f"无法识别的 wrap_mode: {self.wrap_mode!r}，回退为 blacklist")
             self.wrap_mode = "blacklist"
-        self.fix_missing_msg = cfg.get("fix_missing_msg", True)
+        self.fix_missing_msg = cfg.get("fix_missing_msg", False)
         self.fix_double_brackets = cfg.get("fix_double_brackets", True)
         # 还原 `<\/msg>` 这类反斜杠转义的标签定界符（模型从 JSON/正则习惯串味）
         self.fix_backslash_tags = cfg.get("fix_backslash_tags", True)
@@ -200,8 +301,22 @@ class XmlTagFixerPlugin(BasePlugin):
         self.merge_marker_span_msgs = cfg.get("merge_marker_span_msgs", True)
         # 「处理 msg 外杂散内容」总开关（键名保留 strip_reasoning_block 兼容旧配置）
         # 1.5.0 起默认关闭：打开时模型写在 <msg> 外的**规划/心声**会被当成消息发出。
-        # 关掉后仍会补包「忘带 msg 的功能标签」（语音/图片/@/表情），不影响修复能力。
         self.handle_stray_content = cfg.get("strip_reasoning_block", False)
+        # msg 外裸文本处置（仅在 fix_missing_msg / handle_stray_content 都关闭时生效）：
+        #   keep      默认：不处理，原样保留在历史里（框架本来就不发送没有 <msg> 的裸文本）
+        #   drop      ：丢弃这些裸文本
+        #   reasoning ：转存到模型思考区（reasoning_content），不进消息也不丢历史
+        self.stray_text_policy = cfg.get("stray_text_policy", "keep")
+        if self.stray_text_policy not in ("keep", "drop", "reasoning"):
+            logger.warning(
+                f"无法识别的 stray_text_policy: {self.stray_text_policy!r}，回退为 keep")
+            self.stray_text_policy = "keep"
+        self._terminated = False
+        self._tag_cache: dict = {}
+        #: 当前请求的 TagSet 活引用（弱引用）。有些插件（如 gamehub 的动态 root 标签）
+        #: 在本插件 MEDIUM 钩子**之后**才把标签注册进请求级 tag_set，快照会漏；
+        #: 保留引用即可在响应时实时查询，避免把已注册标签误判成未注册。
+        self._live_tag_set = None
         # @on.llm_request 缓存的已注册标签名（区分 msg 级 / root 级），
         # 用于杂散内容按身份分流：已注册标签内容绝不转义，未注册标签内部整体转义。
         # 初始值填入框架内置标签：即使缓存尚未刷新（异常/首次），内置功能标签也受保护
@@ -210,10 +325,15 @@ class XmlTagFixerPlugin(BasePlugin):
             "record", "file", "video", "poke", "json",
         }
         self._registered_root_tags: set = set()
-        # 排除的邮箱域名后缀（额外保护）；显式配成 null 时回退默认，避免迭代 None 崩
-        self.text_at_exclude_domains = cfg.get("text_at_exclude_domains") or [
-            "com", "cn", "net", "org", "edu", "gov", "io", "co", "uk", "jp", "de", "fr", "ru"
-        ]
+        # 排除的邮箱域名后缀（额外保护）。
+        # 未配置 / 配成 null → 用默认表；显式配成空列表 → 尊重用户（不再回退默认）。
+        _domains = cfg.get("text_at_exclude_domains")
+        if _domains is None:
+            _domains = ["com", "cn", "net", "org", "edu", "gov", "io",
+                        "co", "uk", "jp", "de", "fr", "ru"]
+        elif not isinstance(_domains, (list, tuple, set)):
+            _domains = [str(_domains)]
+        self.text_at_exclude_domains = [str(d).strip() for d in _domains if str(d).strip()]
         # 框架内置媒体/控制标签：内容不是普通文本，完全不递归、不包裹
         self.IGNORE_TAGS = {
             "file", "record", "video", "image", "sticker", "forward", "reply", "reasoning",
@@ -243,11 +363,13 @@ class XmlTagFixerPlugin(BasePlugin):
         self.force_wrap_tags -= self.no_wrap_tags
 
         # ── 工具调用搭救（tool_rescue）─────────────────────────────────
-        # 模型把工具调用写成文本（自造 XML 标签 / DeepSeek DSML 泄漏）时，
-        # 在响应边界翻译成框架原生 tool_calls —— 执行/回灌/续跑全走框架原生路径。
-        self.tool_tag_rescue = cfg.get("tool_tag_rescue", False)  # 默认关：开箱零行为变化，想用再开
-        self.rescue_dsml = cfg.get("rescue_dsml", True)
-        self.rescue_xml_tooltag = cfg.get("rescue_xml_tooltag", True)
+        # 模型把工具调用写成文本（自造 XML 标签 / DSML 泄漏 / Harmony 频道 / 残引号 XML）
+        # 时，在响应边界翻译成框架原生 tool_calls —— 执行/回灌/续跑全走框架原生路径。
+        # 1.7.0 起统一为一个总开关（旧 rescue_dsml / rescue_xml_tooltag 键忽略）。
+        self.tool_tag_rescue = cfg.get("tool_tag_rescue", True)
+        # 内部兼容属性：统一开关开启时全部形态都启用（旧配置细项不再生效）
+        self.rescue_dsml = True
+        self.rescue_xml_tooltag = True
         # 搭救成功后的提示记录：默认关；开启也只用 persist=False 的当轮提示
         # （不写长期记忆、不落历史存档 —— 下轮即消失，零污染）。
         self.rescue_feedback = cfg.get("rescue_feedback", False)
@@ -355,9 +477,17 @@ class XmlTagFixerPlugin(BasePlugin):
         return m.group(0) if m else ""
 
     async def initialize(self):
+        global _ACTIVE_PLUGIN_REF
+        self._terminated = False
+        # 迁移必须在安装搭救/协同之前跑完：旧用户 tool_tag_rescue false→true 要本轮生效
+        self._run_config_migration()
+        _ACTIVE_PLUGIN_REF = weakref.ref(self)
         if self.tool_tag_rescue:
             try:
-                from .tool_rescue import ToolRescue
+                try:
+                    from .tool_rescue import ToolRescue
+                except ImportError:
+                    from tool_rescue import ToolRescue
                 self._rescue = ToolRescue(self)
                 self._rescue.install()
             except Exception:
@@ -370,15 +500,41 @@ class XmlTagFixerPlugin(BasePlugin):
                     f"fallback={self.fallback_wrap_text}, no_wrap={sorted(self.no_wrap_tags)}, "
                     f"flatten={self.flatten_no_wrap_tags}, record_split={self.fix_record_split}, "
                     f"split_blank={self.split_blank_line_messages}, stray={self.handle_stray_content}, "
+                    f"stray_policy={self.stray_text_policy}, "
                     f"tool_rescue={self.tool_tag_rescue and self._rescue is not None})")
-        self._run_config_migration()
         self._try_takeover_mimo()
         self._try_attach_stream_peers()
+
+    def _sync_manager_config(self, cfg: dict) -> None:
+        """把迁移后的配置同步到 PluginManager 的内存缓存 plugin_configs。
+
+        框架 init_plugin 会先把 cfg 放进 plugin_configs 再调 initialize()；WebUI
+        读的是这份缓存。不同步的话界面仍显示旧默认值，用户改任一设置点保存时，
+        整份旧配置（连同迁移 marker）会被写回文件 ⇒ 迁移被永久回滚，隐私默认失效。
+        """
+        try:
+            mgr = getattr(self.ctx, "plugin_mgr", None)
+            cache = getattr(mgr, "plugin_configs", None)
+            if not isinstance(cache, dict):
+                return
+            keys = (_STRIP_KEY, _FIX_MSG_KEY, _TOOL_RESCUE_KEY,
+                    _MIGRATION_KEY, _MIGRATION_KEY_170)
+            entry = cache.get(PLUGIN_ID)
+            if isinstance(entry, dict):
+                for k in keys:
+                    if k in cfg:
+                        entry[k] = cfg[k]
+            elif entry is None:
+                cache[PLUGIN_ID] = dict(cfg)
+        except Exception:
+            logger.debug("[xml_tag_fixer] 同步迁移结果到插件管理器缓存失败（忽略）",
+                         exc_info=True)
 
     def _run_config_migration(self) -> None:
         """执行一次性配置迁移（幂等），并让当前会话立即采用迁移后的值。
 
-        只在本插件首次以 1.5.1 运行时生效一次；之后无论用户怎么改都不再干预。
+        1.5.1（strip_reasoning_block）与 1.7.0（fix_missing_msg / tool_tag_rescue）
+        各只生效一次；之后无论用户怎么改都不再干预。
         迁移失败一律静默降级（保持原配置与原行为），绝不影响插件可用性。
         """
         try:
@@ -386,17 +542,24 @@ class XmlTagFixerPlugin(BasePlugin):
             if path is None:
                 logger.debug("[xml_tag_fixer] 无法定位插件配置文件，跳过迁移")
                 return
-            action = migrate_config_once(path)
-            if action is None:
+            a1 = migrate_config_once(path)
+            a2 = migrate_config_v170(path)
+            if a1 is None and a2 is None:
                 return
-            # ★ 迁移改的是文件，但本实例的 handle_stray_content 在 __init__
-            #    时就读定了 ⇒ 必须回填，否则要等下次重载才生效（实测确认）。
-            #    重读文件而不是直接用 False：迁移也可能是"保持原值"。
+            # ★ 迁移改的是文件，但本实例字段在 __init__ 时就读定了 ⇒ 必须回填
             cfg = _read_json(path)
-            if isinstance(cfg, dict) and _STRIP_KEY in cfg:
-                self.handle_stray_content = cfg[_STRIP_KEY]
-                logger.info(f"[xml_tag_fixer] 迁移后当前会话立即采用 {_STRIP_KEY}="
-                            f"{self.handle_stray_content}")
+            if isinstance(cfg, dict):
+                if _STRIP_KEY in cfg:
+                    self.handle_stray_content = cfg[_STRIP_KEY]
+                if isinstance(cfg.get(_FIX_MSG_KEY), bool):
+                    self.fix_missing_msg = cfg[_FIX_MSG_KEY]
+                if isinstance(cfg.get(_TOOL_RESCUE_KEY), bool):
+                    self.tool_tag_rescue = cfg[_TOOL_RESCUE_KEY]
+                logger.info(
+                    f"[xml_tag_fixer] 迁移后当前会话立即采用 strip={self.handle_stray_content}, "
+                    f"fix_missing_msg={self.fix_missing_msg}, "
+                    f"tool_tag_rescue={self.tool_tag_rescue}")
+                self._sync_manager_config(cfg)
         except Exception as e:
             logger.error(f"[xml_tag_fixer] 配置迁移异常（已忽略，保持原配置）: {e}")
 
@@ -405,7 +568,7 @@ class XmlTagFixerPlugin(BasePlugin):
         """定位 data/config/plugins/xml_tag_fixer.json。
 
         框架布局：`get_config_path()/plugins/<plugin_id>.json`
-        （见 core/plugin/plugin_registry.py 的 PLUGIN_CONFIG_DIR）。
+        （见 core/plugin/manager.py 的 PLUGIN_CONFIG_DIR）。
         只做定位，不做任何猜测性写入。
         """
         try:
@@ -415,7 +578,13 @@ class XmlTagFixerPlugin(BasePlugin):
             return None
 
     async def terminate(self):
+        global _ACTIVE_PLUGIN_REF
+        self._terminated = True
+        self._live_tag_set = None
+        if _ACTIVE_PLUGIN_REF is not None and _ACTIVE_PLUGIN_REF() is self:
+            _ACTIVE_PLUGIN_REF = None
         self._detach_stream_peers()
+        self._restore_mimo()
         if self._rescue is not None:
             try:
                 self._rescue.uninstall()
@@ -450,8 +619,29 @@ class XmlTagFixerPlugin(BasePlugin):
         if getattr(inst, "auto_format_fix", False):
             if self.flatten_no_wrap_tags and self.fix_record_split:
                 inst.auto_format_fix = False
+                try:
+                    inst._xtf_auto_format_disabled_by = self
+                except Exception:
+                    pass
                 logger.info("已接管 MiMo TTS 的格式修复（标签摊平 + 语音拆分由本插件处理），"
                             "mimo 插件的 auto_format_fix 已运行时关闭")
+
+    def _restore_mimo(self):
+        """terminate 时还原我们运行时关掉的 mimo auto_format_fix（仅还原自己改的）。"""
+        try:
+            inst = self.ctx.get_plugin_inst(MIMO_PLUGIN_ID)
+        except Exception:
+            return
+        if inst is None:
+            return
+        try:
+            if getattr(inst, "_xtf_auto_format_disabled_by", None) is self:
+                inst.auto_format_fix = True
+                delattr(inst, "_xtf_auto_format_disabled_by")
+                logger.info("已还原 MiMo TTS 的 auto_format_fix（本插件已停用/卸载）")
+        except Exception:
+            logger.debug("[xml_tag_fixer] 还原 mimo auto_format_fix 失败（忽略）",
+                         exc_info=True)
 
     # ========== 可选流式协同（acc 抢发 / QQ 官方 token 预览）==========
 
@@ -465,6 +655,233 @@ class XmlTagFixerPlugin(BasePlugin):
             except Exception:
                 logger.debug(f"[xml_tag_fixer] 流式协同挂接跳过: {attach.__name__}",
                              exc_info=True)
+        # 加速器自身重载可能留下 1 层已终止的 guard（被我们的补丁压着）→ 顺手清掉
+        try:
+            if self._rescue is not None:
+                self._rescue.prune_dead_acc_guard()
+        except Exception:
+            logger.debug("[xml_tag_fixer] 清理旧加速器 guard 层跳过", exc_info=True)
+
+    def _try_revive_acc_wrapper(self, node, acc_ref=None) -> bool:
+        """把「已终止旧实例」留下的本插件 acc 包装层就地复活：把闭包里的插件
+        实例（自由变量 `self`）改指当前活跃实例。成功返回 True。
+
+        为什么必须就地改闭包：本插件的包装函数可能被别的插件（输出改写器）
+        的闭包提前捕获，或记录在它自己的属性里；只改父节点属性影响不到
+        已经捕获的行为，而在别人外层再叠一层又会让每次重载多一层、
+        旧实例被旧闭包滞留。改同一个函数对象的闭包单元对两边同时生效。
+        """
+        try:
+            if getattr(node, "__self__", None) is not None:
+                return False        # bound method 没法写 owner 属性，交给重建路径
+            closure = getattr(node, "__closure__", None) or ()
+            names = getattr(getattr(node, "__code__", None), "co_freevars", ()) or ()
+            if not names or len(closure) != len(names):
+                return False
+            changed = False
+            for nm, cell in zip(names, closure):
+                try:
+                    cur = cell.cell_contents
+                except ValueError:
+                    continue
+                if nm == "self":
+                    if getattr(cur, "_terminated", False):
+                        cell.cell_contents = self
+                        changed = True
+                elif nm == "acc_ref" and acc_ref is not None and cur is not acc_ref:
+                    if getattr(cur, "_make_engine", None) is not None:   # 原来是 acc 实例
+                        cell.cell_contents = acc_ref
+                        changed = True
+            if changed:
+                try:
+                    node._xtf_acc_owner = self
+                except Exception:
+                    return False    # owner 改不动 ⇒ 不算复活成功，让上层重建一层
+            return changed
+        except Exception:
+            logger.debug("[xml_tag_fixer] acc 旧包装层就地复活失败（改用重建）", exc_info=True)
+            return False
+
+    def _revive_dead_acc_layers(self, node, inst, acc_ref=None, depth: int = 0, seen=None):
+        """把 acc 工厂链里「属于已 terminate 旧实例」的本插件层就地复活为活跃层。
+
+        热重载/热更新后旧层还在链上：旧模块的全局引用已清空，那一层拿不到
+        活跃实例 ⇒ 已缓存代理的抢发清理与 on_complete 搭救静默失效。
+        别的插件（如输出改写器）可能把我们包在中间、并用 `_owr_original` /
+        `_acc_original` 串链：沿属性下探，能就地复活就绝不替换（不叠新层）；
+        只有闭包形状不符、无法就地复活时才退回「用活跃实例重建一层」。
+        """
+        if node is None or depth > 8:
+            return node
+        if seen is None:
+            seen = set()
+        if id(node) in seen:
+            return node
+        seen.add(id(node))
+        owner = getattr(node, "_xtf_acc_owner", None)
+        if owner is not None:
+            if not getattr(owner, "_terminated", False):
+                return node                      # 活跃层：保持
+            if self._try_revive_acc_wrapper(node, acc_ref):
+                return node                      # 已就地复活（同一个函数对象）
+            inner = getattr(node, "_xtf_acc_original", None)
+            if inner is None or inner is node:
+                return node
+            return self._build_acc_engine_factory(
+                self._revive_dead_acc_layers(inner, inst, acc_ref, depth + 1, seen), acc_ref or inst)
+        for attr in ("_xtf_acc_original", "_owr_original", "_acc_original"):
+            inner = getattr(node, attr, None)
+            if inner is None or inner is node:
+                continue
+            fixed = self._revive_dead_acc_layers(inner, inst, acc_ref, depth + 1, seen)
+            if fixed is not inner:
+                try:
+                    setattr(node, attr, fixed)
+                except Exception:
+                    logger.debug("[xml_tag_fixer] 复活 acc 失效层失败（忽略）", exc_info=True)
+            return node
+        return node
+
+    @staticmethod
+    def _live_plugin_from_acc(acc, fallback):
+        """从 acc 实例当前的 `_make_engine` 链上找活跃插件实例。
+
+        旧模块遗留的闭包看不到新模块的全局引用，通过 acc 实例兜底，
+        让旧闭包也能把协同工作转交给新实例（热重载后不失效）。
+        """
+        try:
+            cur = getattr(acc, "_make_engine", None)
+        except Exception:
+            return fallback
+        seen = set()
+        while cur is not None and id(cur) not in seen:
+            seen.add(id(cur))
+            owner = getattr(cur, "_xtf_acc_owner", None)
+            if owner is not None and not getattr(owner, "_terminated", False):
+                return owner
+            nxt = None
+            for attr in ("_xtf_acc_original", "_owr_original", "_acc_original"):
+                cand = getattr(cur, attr, None)
+                if cand is not None and cand is not cur:
+                    nxt = cand
+                    break
+            if nxt is None:
+                break
+            cur = nxt
+        return fallback
+
+    @staticmethod
+    def _acc_factory_chain_has_xtf(fn, depth: int = 0, seen=None) -> bool:
+        """探测 acc 引擎工厂链里是否已有本插件的包装层（含旧实例）。"""
+        if fn is None or depth > 8:
+            return False
+        if getattr(fn, "_xtf_acc_owner", None) is not None:
+            return True
+        if seen is None:
+            seen = set()
+        if id(fn) in seen:
+            return False
+        seen.add(id(fn))
+        for attr in ("_owr_original", "_xtf_acc_original", "_acc_original"):
+            inner = getattr(fn, attr, None)
+            if inner is not None and inner is not fn:
+                if XmlTagFixerPlugin._acc_factory_chain_has_xtf(inner, depth + 1, seen):
+                    return True
+        return False
+
+    @staticmethod
+    def _acc_factory_chain_has_live_xtf(fn, depth: int = 0, seen=None) -> bool:
+        """链上是否有「还活着」的本插件层（已终止旧实例的层不算）。
+
+        与 `_acc_factory_chain_has_xtf` 的区别：热重载后旧层仍然在链上，
+        但它的 owner 已 terminate；此时必须补一层新的活跃层，否则协同永远失效。
+        其它插件的包装层会用 `_owr_original` / `_acc_original` 串起来，这里一并穿透。
+        """
+        if fn is None or depth > 8:
+            return False
+        owner = getattr(fn, "_xtf_acc_owner", None)
+        if owner is not None:
+            return not getattr(owner, "_terminated", False)
+        if seen is None:
+            seen = set()
+        if id(fn) in seen:
+            return False
+        seen.add(id(fn))
+        for attr in ("_owr_original", "_xtf_acc_original", "_acc_original"):
+            inner = getattr(fn, attr, None)
+            if inner is not None and inner is not fn:
+                if XmlTagFixerPlugin._acc_factory_chain_has_live_xtf(inner, depth + 1, seen):
+                    return True
+        return False
+
+    def _build_acc_engine_factory(self, base, acc=None):
+        """构建 acc 引擎工厂包装；闭包按当前活跃实例分派（热重载后自动跟随）。"""
+        acc_ref = acc if acc is not None else getattr(base, "__self__", None)
+
+        def make_engine(request=None):
+            engine = base(request)
+            plugin = _get_active_plugin(self)
+            if plugin is self and getattr(plugin, "_terminated", False):
+                # 本闭包来自已重载的旧模块：转交给 acc 上当前的活跃实例
+                plugin = XmlTagFixerPlugin._live_plugin_from_acc(acc_ref, plugin)
+            if plugin is None or not getattr(plugin, "enabled", False) \
+                    or getattr(plugin, "_terminated", False):
+                return engine
+            try:
+                plugin._instrument_acc_engine(engine, request)
+            except Exception:
+                logger.exception("[xml_tag_fixer] acc 引擎协同异常（按原引擎放行）")
+            return engine
+
+        make_engine._xtf_acc_owner = self
+        make_engine._xtf_acc_original = base
+        return make_engine
+
+    def _patch_cached_acc_proxies(self, inst) -> int:
+        """把 acc 已缓存代理的 _engine_factory 补上本插件层。
+
+        acc 的 LLMClientProxy 在创建时捕获当时的 _make_engine 绑定方法并按
+        (provider, model) 长期缓存；插件热重载/后启用/acc 重载后，已有代理不会
+        自动看到新的 _make_engine ⇒ 抢发清理与 on_complete 搭救会被整条绕过。
+        这里只给“链上完全没有本插件层”的代理补一层；已有旧实例层的由活跃实例
+        分派自动接管（不重复叠加）。
+        """
+        cache = getattr(inst, "_proxy_cache", None)
+        if not isinstance(cache, dict) or not cache:
+            return 0
+        patched = 0
+        for proxy in list(cache.values()):
+            try:
+                cur = getattr(proxy, "_engine_factory", None)
+                if not callable(cur):
+                    continue
+                # 链上「已终止旧实例」的层就地换成活跃层（不叠在别人外层之上）
+                revived = self._revive_dead_acc_layers(cur, inst, inst)
+                if revived is not cur:
+                    try:
+                        object.__setattr__(proxy, "_engine_factory", revived)
+                    except Exception:
+                        try:
+                            proxy._engine_factory = revived
+                        except Exception:
+                            continue
+                    cur = revived
+                    patched += 1
+                # 只认「还活着」的本插件层：旧实例残留的层不能挡住补挂
+                if self._acc_factory_chain_has_live_xtf(cur):
+                    continue
+                new_factory = self._build_acc_engine_factory(cur, inst)
+                try:
+                    object.__setattr__(proxy, "_engine_factory", new_factory)
+                except Exception:
+                    try:
+                        proxy._engine_factory = new_factory
+                    except Exception:
+                        continue
+                patched += 1
+            except Exception:
+                continue
+        return patched
 
     def _try_attach_acc(self):
         """包装 acc 的引擎工厂：抢发前清残片，完成时接工具搭救。
@@ -481,39 +898,60 @@ class XmlTagFixerPlugin(BasePlugin):
         current = getattr(inst, "_make_engine", None)
         if not callable(current):
             return
+        # 先把链上「已终止旧实例」的本插件层就地复活为活跃层（任意深度）
+        revived = self._revive_dead_acc_layers(current, self, inst)
+        if revived is not current:
+            try:
+                inst._make_engine = revived
+                current = revived
+            except Exception:
+                logger.debug("[xml_tag_fixer] acc 工厂链复活失败（忽略）", exc_info=True)
         if getattr(current, "_xtf_acc_owner", None) is self:
             self._acc_instance = inst
-            self._acc_original_make_engine = current._xtf_acc_original
+            self._acc_original_make_engine = getattr(current, "_xtf_acc_original", None)
+            patched = self._patch_cached_acc_proxies(inst)
+            if patched:
+                logger.info(f"[xml_tag_fixer] 已补挂 {patched} 个 acc 缓存代理的协同层")
             return
         if self._acc_instance is inst:
-            return  # 后续另有包装：不重复叠加，也不误拆别人的层
+            # 已有别的插件包在我们外层：不重复叠加，但要确保缓存代理有本插件层
+            patched = self._patch_cached_acc_proxies(inst)
+            if patched:
+                logger.info(f"[xml_tag_fixer] 已补挂 {patched} 个 acc 缓存代理的协同层")
+            return
+        if self._acc_factory_chain_has_live_xtf(current):
+            # 链上已有活跃的本插件层（刚复活的那层，或被别的插件压在中间）：
+            # 不重复叠加，只把缓存代理补齐
+            self._acc_instance = inst
+            self._acc_original_make_engine = None
+            patched = self._patch_cached_acc_proxies(inst)
+            if patched:
+                logger.info(f"[xml_tag_fixer] 已补挂 {patched} 个 acc 缓存代理的协同层")
+            return
         original = getattr(current, "_xtf_acc_original", current)
-
-        def make_engine(request=None):
-            engine = original(request)
-            try:
-                self._instrument_acc_engine(engine, request)
-            except Exception:
-                logger.exception("[xml_tag_fixer] acc 引擎协同异常（按原引擎放行）")
-            return engine
-
-        make_engine._xtf_acc_owner = self
-        make_engine._xtf_acc_original = original
+        make_engine = self._build_acc_engine_factory(original, inst)
         inst._make_engine = make_engine
         self._acc_instance = inst
         self._acc_original_make_engine = original
-        logger.info("[xml_tag_fixer] 已接入 acc 抢发残片清理与工具搭救协同")
+        patched = self._patch_cached_acc_proxies(inst)
+        logger.info("[xml_tag_fixer] 已接入 acc 抢发残片清理与工具搭救协同"
+                    + (f"（补挂 {patched} 个缓存代理）" if patched else ""))
 
     def _instrument_acc_engine(self, engine, request):
         if getattr(engine, "_xtf_acc_instrumented", False):
             return
+        acc_ref = self._acc_instance
         original_emit = getattr(engine, "emit", None)
         if callable(original_emit):
             async def emit_clean(seg):
-                if not self.enabled:
+                plugin = _get_active_plugin(self)
+                if plugin is self and getattr(plugin, "_terminated", False):
+                    plugin = XmlTagFixerPlugin._live_plugin_from_acc(acc_ref, plugin)
+                if plugin is None or not getattr(plugin, "enabled", False) \
+                        or getattr(plugin, "_terminated", False):
                     return await original_emit(seg)
                 try:
-                    cleaned = "\n".join(self._clean_orphan_debris_blocks([seg]))
+                    cleaned = "\n".join(plugin._clean_orphan_debris_blocks([seg]))
                 except Exception:
                     logger.exception("[xml_tag_fixer] acc 抢发清理异常（按原段放行）")
                     return await original_emit(seg)
@@ -525,25 +963,44 @@ class XmlTagFixerPlugin(BasePlugin):
             engine.emit = emit_clean
 
         previous = getattr(engine, "on_complete", None)
-        rescue = self._rescue
 
         def complete(resp):
+            plugin = _get_active_plugin(self)
+            if plugin is self and getattr(plugin, "_terminated", False):
+                plugin = XmlTagFixerPlugin._live_plugin_from_acc(acc_ref, plugin)
+            active = (plugin is not None and getattr(plugin, "enabled", False)
+                      and not getattr(plugin, "_terminated", False))
             try:
                 # 与普通 chat 包装同一请求级闸门：摘要/决策等无工具直调不翻译。
-                if self.enabled and rescue is not None and (
-                        getattr(request, "tools", None) or getattr(request, "tool_set", None)):
-                    rescue.translate(resp)
+                if active:
+                    rescue = getattr(plugin, "_rescue", None)
+                    if rescue is None:
+                        try:
+                            from .tool_rescue import _ACTIVE_RESCUE
+                        except ImportError:
+                            from tool_rescue import _ACTIVE_RESCUE
+                        rescue = _ACTIVE_RESCUE
+                    try:
+                        try:
+                            from .tool_rescue import _request_has_tools
+                        except ImportError:
+                            from tool_rescue import _request_has_tools
+                        has_tools = _request_has_tools(request)
+                    except Exception:
+                        has_tools = bool(getattr(request, "tools", None) or getattr(request, "tool_set", None))
+                    if rescue is not None and not getattr(rescue, "_terminated", False) and has_tools:
+                        rescue.translate(resp, request)
             except Exception:
                 logger.exception("[xml_tag_fixer] acc 工具搭救异常（保留原响应）")
             try:
                 # acc 台账原本记录未清理段；若本轮会经过最终修复，必须同步成同一形态，
                 # 否则“抢发的是清理文、台账是原始文”会导致混合正文段剥离失败并重复。
                 # only_final 跳过带工具步时保留原台账，因为最终 text_response 不会被改写。
-                if self.enabled and not (self.only_final and getattr(resp, "tool_calls", None)):
+                if active and not (plugin.only_final and getattr(resp, "tool_calls", None)):
                     segs = getattr(resp, "_accel_early_sent_segments", None)
                     if isinstance(segs, list):
                         resp.__dict__["_accel_early_sent_segments"] = [
-                            "\n".join(self._clean_orphan_debris_blocks([seg])) for seg in segs
+                            "\n".join(plugin._clean_orphan_debris_blocks([seg])) for seg in segs
                         ]
             except Exception:
                 logger.exception("[xml_tag_fixer] acc 抢发台账规范化异常（保留原台账）")
@@ -575,7 +1032,9 @@ class XmlTagFixerPlugin(BasePlugin):
             return
 
         def observe_raw(adapter, client, target, msg_id, raw):
-            if not self.enabled:
+            plugin = _get_active_plugin(self)
+            if plugin is None or not getattr(plugin, "enabled", False) \
+                    or getattr(plugin, "_terminated", False):
                 return original(adapter, client, target, msg_id, raw)
             # 原始 `</use>` 本就会被 display_text_of 截掉；只检查实体和工具截断候选。
             if raw and not any(x in raw for x in ("&lt;", "&gt;", "&#")):
@@ -584,10 +1043,10 @@ class XmlTagFixerPlugin(BasePlugin):
                     return original(adapter, client, target, msg_id, raw)
             try:
                 shown = display(raw)
-                if not self.fallback_strip_tags:
+                if not plugin.fallback_strip_tags:
                     return original(adapter, client, target, msg_id, raw)
                 decoded = xml_unescape(shown, {"&quot;": '"', "&apos;": "'"})
-                cleaned = self._clean_orphan_debris_text(decoded)
+                cleaned = plugin._clean_orphan_debris_text(decoded)
                 if cleaned == decoded:
                     cleaned = shown       # 普通实体正文保持原预览，不做额外规范化
             except Exception:
@@ -623,6 +1082,28 @@ class XmlTagFixerPlugin(BasePlugin):
                     inst._make_engine = original
             except Exception:
                 logger.debug("[xml_tag_fixer] acc 协同卸载跳过", exc_info=True)
+        if inst is not None:
+            # 已缓存代理的工厂层若就是本实例这一层，也还原掉：
+            # 停用/卸载后旧实例不再被自己的包装层（闭包 + __dict__）滞留。
+            try:
+                cache = getattr(inst, "_proxy_cache", None)
+                if isinstance(cache, dict):
+                    for p in list(cache.values()):
+                        try:
+                            f = getattr(p, "_engine_factory", None)
+                            if getattr(f, "_xtf_acc_owner", None) is not self:
+                                continue
+                            orig = getattr(f, "_xtf_acc_original", None)
+                            if orig is None:
+                                continue
+                            try:
+                                object.__setattr__(p, "_engine_factory", orig)
+                            except Exception:
+                                p._engine_factory = orig
+                        except Exception:
+                            continue
+            except Exception:
+                logger.debug("[xml_tag_fixer] acc 代理工厂还原跳过", exc_info=True)
         manager, original = self._qq_preview_instance, self._qq_preview_original
         if manager is not None and original is not None:
             try:
@@ -665,7 +1146,8 @@ class XmlTagFixerPlugin(BasePlugin):
     )
     # 散段是「单个标签块」（成对或自闭合）的识别
     _STRAY_SINGLE_BLOCK_RE = re.compile(
-        r"^<([a-zA-Z][\w-]*)(?:\s[^>]*)?>.*?</\1>$|^<([a-zA-Z][\w-]*)(?:\s[^>]*)?/>$", re.DOTALL)
+        r"^<([a-zA-Z][\w-]*)(?:\s[^>]*)?>(?:(?!</?\1(?:\s[^>]*)?>).)*?</\1>\Z"
+        r"|^<([a-zA-Z][\w-]*)(?:\s[^>]*?)?/>\Z", re.DOTALL)
     # 标签开口（判断未闭合尾巴用；属性懒惰匹配，避免吞掉自闭合的 /）
     _TAG_OPEN_RE = re.compile(r"<([a-zA-Z][\w-]*)(?:\s[^>]*?)?(/?)>")
 
@@ -675,9 +1157,13 @@ class XmlTagFixerPlugin(BasePlugin):
             return
         names = ", ".join(c["name"] for c in calls)
         self._rescue_notes.append(
-            f"<system_reminder>上一轮你把工具调用写成了消息文本（XML/DSML 标签），"
-            f"系统已代为翻译执行：{names}。建议优先使用原生工具调用通道。"
+            f"<system_reminder>你刚才的回复把工具调用写成了文本（如 <工具名>…</工具名> 或 "
+            f"<|channel|>commentary 这类形态），系统已把它转换为原生工具调用并执行：{names}"
+            f"（参数已按工具 schema 校验，原文本已从消息中移除）。下次请直接使用原生工具调用通道。"
             f"</system_reminder>")
+        # 防泄漏：若长期没有 on_llm_request 消费（直调/异常路径），只保留最近 32 条
+        if len(self._rescue_notes) > 32:
+            del self._rescue_notes[:-32]
 
     @on.llm_request()
     async def cache_registered_tags(self, event, req, tag_set, *_):
@@ -689,10 +1175,36 @@ class XmlTagFixerPlugin(BasePlugin):
         # 协同插件可能刚重载：请求前重挂到新实例，当前这轮流式输出即受保护。
         self._try_attach_stream_peers()
         try:
-            self._registered_msg_tags = {t.name for t in tag_set.get_all()}
-            self._registered_root_tags = {t.name for t in tag_set.get_all_root()}
+            msg_tags = {t.name for t in tag_set.get_all()}
+            root_tags = {t.name for t in tag_set.get_all_root()}
+        except Exception:
+            msg_tags, root_tags = set(), set()
+        # ★ 框架 v3.5.2+ 的 ON_LLM_REQUEST 早于 tag_registry→tag_set 注册：
+        #   此刻 tag_set 只有 SYS_HIGH 阶段内置插件注册的标签，@register.tag 的
+        #   插件标签还没补进来。必须与全局 tag_registry 取并集，否则缓存会被
+        #   空集合覆盖，已注册的 msg 级标签会被误判成未注册（漏补/漏保护）。
+        try:
+            from core.tag import tag_registry
+            msg_tags |= {t.name for t in tag_registry.get_all()}
+            root_tags |= {t.name for t in tag_registry.get_all_root()}
         except Exception:
             pass
+        if msg_tags or root_tags:
+            self._registered_msg_tags = msg_tags
+            self._registered_root_tags = root_tags
+            sid = getattr(event, "sid", None) if event is not None else None
+            if sid is not None:
+                try:
+                    try:
+                        ts_ref = weakref.ref(tag_set) if tag_set is not None else None
+                    except TypeError:
+                        ts_ref = tag_set
+                    self._tag_cache[str(sid)] = (set(msg_tags), set(root_tags), ts_ref)
+                    if len(self._tag_cache) > 128:
+                        for k in list(self._tag_cache)[:64]:
+                            self._tag_cache.pop(k, None)
+                except Exception:
+                    pass
         # 搭救反馈提示（persist=False：只活在当轮请求里，不写记忆/历史）
         if self._rescue_notes:
             try:
@@ -715,7 +1227,7 @@ class XmlTagFixerPlugin(BasePlugin):
 
     # ========== 可解析性硬闸门 ==========
     #
-    # 框架侧（core/message_manager.py:send_xml_messages）对整段文本只有一次
+    # 框架侧（core/workflow/src/im/output_parser.py 的 XMLOutputParser.parse）对整段文本只有一次
     # ET.fromstring 机会，解析失败就走 `logger.error("Error parsing message")`
     # 直接 return []，**本轮一条消息都发不出去**。所以"输出必须可解析"是
     # 本插件的最高不变量，任何修复分支都必须过这道闸。
@@ -830,13 +1342,18 @@ class XmlTagFixerPlugin(BasePlugin):
         return segments
 
     @staticmethod
+    @lru_cache(maxsize=128)
+    def _open_tag_pattern(tag: str):
+        return re.compile(rf"<{re.escape(tag)}(?:\s[^>]*?)?(/?)>")
+
+    @staticmethod
     def _find_matching_close(tag: str, s: str, start: int) -> Optional[int]:
         """从 `start` 起为标签 `tag` 找"配对的那一个" `</tag>`，返回其起始下标。
 
         必须做深度配对：同名嵌套时（`<record a><record b>`）第一个 `</record>`
         关闭的是**内层**，用 `f"</{tag}>" in rest` 这种全局包含判断会误判成已关闭。
         """
-        opens = re.compile(rf"<{re.escape(tag)}(?:\s[^>]*?)?(/?)>")
+        opens = XmlTagFixerPlugin._open_tag_pattern(tag)
         depth = 1
         pos = start
         while pos < len(s):
@@ -869,14 +1386,38 @@ class XmlTagFixerPlugin(BasePlugin):
         无论「处理 msg 外杂散内容」开关如何，这一步都必须执行：
         它的首要职责是**防止坏结构破坏解析**，而不是决定内容去留。
         """
+        # ── 性能：一次性统计每个标签的开/闭数量 ──
+        # 原实现每轮对每个候选都做 O(n) 深度配对；几百个未闭合 root 标签时
+        # 会退化为 O(迭代数 × n²)。这里只用 O(1) 计数做必要条件判据：
+        #   - 已注册分支只在末尾追加闭合 ⇒ 开数 > 闭数 即必然未闭合，免深度配对；
+        #   - 任意标签完全没有闭合标签时同理（close_counts == 0）。
+        open_counts: dict = {}
+        close_counts: dict = {}
+        for m in self._TAG_OPEN_RE.finditer(xml_str):
+            if m.group(2) == "/":
+                continue
+            t = m.group(1)
+            open_counts[t] = open_counts.get(t, 0) + 1
+        for m in _CLOSE_ANY_TAG_RE.finditer(xml_str):
+            t = m.group(1)
+            close_counts[t] = close_counts.get(t, 0) + 1
+
         for _ in range(64):
             target = None
             for m in self._TAG_OPEN_RE.finditer(xml_str):
                 tag = m.group(1)
                 if tag == "msg" or m.group(2) == "/":
                     continue
-                if self._find_matching_close(tag, xml_str, m.end()) is not None:
-                    continue
+                registered = (tag in self._registered_msg_tags
+                              or tag in self._registered_root_tags
+                              or tag in self.no_wrap_tags)
+                if registered:
+                    if open_counts.get(tag, 0) <= close_counts.get(tag, 0):
+                        if self._find_matching_close(tag, xml_str, m.end()) is not None:
+                            continue
+                elif close_counts.get(tag, 0) != 0:
+                    if self._find_matching_close(tag, xml_str, m.end()) is not None:
+                        continue
                 if self._inside_msg(xml_str[:m.start()]):
                     continue
                 target = (m, tag)
@@ -885,10 +1426,10 @@ class XmlTagFixerPlugin(BasePlugin):
                 break
             m, tag = target
             if tag in self._registered_msg_tags or tag in self._registered_root_tags or tag in self.no_wrap_tags:
-                # 每轮只补一个闭合，循环会重新做深度配对检查 ——
-                # 同名嵌套时这样能自然逐层补齐，计数法反而会多补。
+                # 每轮只补一个闭合；同名嵌套时逐层补齐
                 logger.debug(f"已补全 root 级未闭合标签 <{tag}>")
                 xml_str = xml_str + f"</{tag}>"
+                close_counts[tag] = close_counts.get(tag, 0) + 1
             else:
                 # 未注册标签：优先在它自己的闭合标签处封口，保全其后内容
                 last_close = xml_str.rfind(f"</{tag}>")
@@ -906,6 +1447,7 @@ class XmlTagFixerPlugin(BasePlugin):
                     insert_at = nxt_msg if nxt_msg != -1 else len(xml_str)
                     logger.debug(f"已在下一个消息前补全未闭合的未注册标签 <{tag}>")
                     xml_str = xml_str[:insert_at] + f"</{tag}>" + xml_str[insert_at:]
+                close_counts[tag] = close_counts.get(tag, 0) + 1
         return xml_str
 
     def _protect_stray_blocks(self, xml_str: str) -> str:
@@ -956,9 +1498,9 @@ class XmlTagFixerPlugin(BasePlugin):
         """
         tag = self._stray_block_tag(seg)
         if tag:
-            if tag in self._registered_root_tags:
+            if self._is_root_tag(tag):
                 return True
-            if tag in self._registered_msg_tags or tag in self.no_wrap_tags:
+            if self._is_msg_tag(tag):
                 return True
             # 未注册标签块（reasoning/think 等）：**也保留**，但处理方式不同 ——
             # 由调用方原样透传（框架对其"静默跳过"：用户看不到，原文进记忆），
@@ -970,6 +1512,283 @@ class XmlTagFixerPlugin(BasePlugin):
         if self.merge_marker_span_msgs and self._BBCODE_MARKER_RE.search(seg):
             return True
         return False
+
+    def _looks_like_tool_syntax(self, seg: str) -> bool:
+        """粗略判断散段是否像「写成文本的工具调用」（永不当普通消息包出去）。
+
+        只用于防止误把 Harmony/DSML/已知工具标签当聊天内容包成 <msg>；
+        真正的搭救由 ToolRescue 在响应边界处理（先于本插件运行）。
+        """
+        if not seg:
+            return False
+        # 必须是「带尖括号的标记形态」才算工具语法：正文里单纯出现
+        # tool_calls / DSML 这类词（聊代码、聊框架）不得影响消息补包。
+        if "<" not in seg and "&lt;" not in seg:
+            return False
+        low = seg.lower()
+        if "<|channel|>" in seg or "<｜" in seg or "dsml" in low:
+            return True
+        if ("<invoke" in low or "</invoke" in low or "<parameter" in low
+                or "<tool_calls" in low or "</tool_calls" in low
+                or "<function_calls" in low or "</function_calls" in low):
+            return True
+        try:
+            names = self._known_tool_names()
+        except Exception:
+            names = set()
+        for name in names:
+            needle = "<" + name
+            pos = seg.find(needle)
+            while pos != -1:
+                nxt = seg[pos + len(needle): pos + len(needle) + 1]
+                if nxt == "" or nxt in " \t\r\n>/\"'":
+                    return True
+                pos = seg.find(needle, pos + 1)
+        return False
+
+    def _keep_text_parseable(self, seg: str) -> str:
+        """stray_text_policy=keep：原样保留文本，仅在会破坏整段 XML 解析时做最小转义。"""
+        if self._is_parseable(seg):
+            return seg
+        # 反转义已有实体后整段转义为纯文本，保证内容语义不变且不拖垮同轮其它 <msg>。
+        # 同时剔除 XML 1.0 非法控制字符：裸文本里出现 \x03 这类字符会让 ET 解析失败，
+        # 若不剔除，keep 原样返回就会拖垮整轮（框架解析失败 ⇒ 本轮零消息）。
+        text = xml_unescape(seg, {"&quot;": '"', "&apos;": "'"})
+        text = self._sanitize_illegal_chars(text)
+        return xml_escape(text)
+
+    # 散段里的自闭合标签块（`<record url="a"/>` / `<think/>`）
+    # ★ 属性部分容忍引号：`<record url="a/>b"/>` 里的 `/>` 在引号内，不是自闭合结尾
+    _STRAY_SELF_CLOSE_RE = re.compile(
+        r"""<([a-zA-Z][\w-]*)((?:\s(?:[^>"']|"[^"]*"|'[^']*')*?)?/)>""")
+
+    def _partition_stray_segment(self, seg: str) -> list:
+        """把散段按原顺序拆成 [(is_tag_block, text), ...]。
+
+        成对块复用 `_STRAY_PAIR_RE`（同名嵌套时走最外层配对），自闭合块用
+        `_STRAY_SELF_CLOSE_RE`。重叠/病态嵌套的块（起点早于上一块终点）保守
+        跳过，绝不切割标签内部。
+        """
+        spans = []
+        for m in self._STRAY_PAIR_RE.finditer(seg):
+            if m.group(1) == "msg":
+                continue
+            spans.append((m.start(), m.end()))
+        for m in self._STRAY_SELF_CLOSE_RE.finditer(seg):
+            if m.group(1) == "msg":
+                continue
+            spans.append((m.start(), m.end()))
+        if not spans:
+            return [(False, seg)]
+        spans.sort()
+        pieces = []
+        pos = 0
+        for s, e in spans:
+            if s < pos:
+                continue
+            if s > pos:
+                pieces.append((False, seg[pos:s]))
+            pieces.append((True, seg[s:e]))
+            pos = e
+        if pos < len(seg):
+            pieces.append((False, seg[pos:]))
+        return pieces
+
+    def _apply_stray_text_policy(self, seg: str, meta) -> list:
+        policy = self.stray_text_policy
+        if policy == "drop":
+            logger.debug(f"已丢弃 msg 外的散段（stray_text_policy=drop）: {seg[:80]}")
+            return []
+        if policy == "reasoning":
+            if meta is not None:
+                meta.append(seg)
+                logger.debug(
+                    f"已把 msg 外散段转入 reasoning_content（stray_text_policy=reasoning）: {seg[:80]}")
+            return []
+        kept = self._keep_text_parseable(seg)
+        if kept != seg:
+            logger.debug("msg 外散段含非法标记，已做最小转义以保证整段可解析")
+        return [kept]
+
+    def _wrap_stray_preserving_roots(self, seg: str, prewrapped: bool = False) -> list:
+        """把散段包成消息时，已注册 root 标签块原样留在 root 级。
+
+        「补全缺失的msg标签=true」或「处理 msg 外杂散内容=true」的旧行为会把
+        带 root 标签（<ignore>/<wake_extend>/<poke_ignore>）的多块散段整段塞进
+        <msg>，root 标签降级成 msg 子元素，丢失 RootTagAction 在发送阶段按序
+        执行的语义。这里按原顺序拆分：文本块照旧包消息，root 标签块留在 root。
+        """
+        pieces = self._partition_stray_segment(seg)
+        if not any(is_block for is_block, _ in pieces):
+            return self._fix_single_msg(f"<msg>{seg}</msg>" if prewrapped else seg)
+        out = []
+        buf = []
+
+        def flush():
+            if not buf:
+                return
+            text = "".join(buf).strip()
+            buf.clear()
+            if text:
+                out.extend(self._fix_single_msg(f"<msg>{text}</msg>" if prewrapped else text))
+
+        for is_block, text in pieces:
+            if is_block:
+                m = self._STRAY_SINGLE_BLOCK_RE.match(text)
+                tag = (m.group(1) or m.group(2)) if m else None
+                if tag and self._is_root_tag(tag):
+                    # root 标签块永远留 root：内容里有裸 & 等不可解析字符时只做转义，
+                    # 绝不降级成文本塞进 <msg>（那会丢掉 RootTagAction 语义）
+                    flush()
+                    out.append(text if self._is_parseable(text) else self._escape_specials(text))
+                    continue
+            buf.append(text)
+        flush()
+        # ★ 绝不返回未处理的原始段：那会绕过逐块可解析闸门，把不可解析内容塞回结果
+        #   （框架 ET 解析失败 ⇒ 本轮 0 条消息）。无有效内容时按旧语义丢弃。
+        return out
+
+    def _resolved_tag_set(self):
+        """把 _live_tag_set（可能是弱引用对象或可调用）解析成 TagSet 或 None。"""
+        ts = self._live_tag_set
+        return ts() if callable(ts) else ts
+
+    def _is_root_tag(self, name: str) -> bool:
+        """是否已注册的 root 级标签。
+
+        三级查询：本请求快照 → 本请求 tag_set 活引用（覆盖 MEDIUM 之后才注册的
+        动态标签，如 gamehub 的 `play_*`）→ 全局 tag_registry 兜底。
+        """
+        if name in self._registered_root_tags:
+            return True
+        ts = self._resolved_tag_set()
+        if ts is not None:
+            try:
+                if ts.get_root(name=name) is not None:
+                    return True
+            except Exception:
+                pass
+        reg = _get_tag_registry()
+        if reg is None:
+            return False
+        try:
+            return reg.get_root(name=name) is not None
+        except Exception:
+            return False
+
+    def _is_msg_tag(self, name: str) -> bool:
+        """是否已注册的 msg 级标签（或 no_wrap 名单成员）。同样带全局表兜底。"""
+        if name in self._registered_msg_tags or name in self.no_wrap_tags:
+            return True
+        ts = self._resolved_tag_set()
+        if ts is not None:
+            try:
+                t = ts.get(name)
+                if t is not None and getattr(t, "parent", None) is not None:
+                    return True
+            except Exception:
+                pass
+        reg = _get_tag_registry()
+        if reg is None:
+            return False
+        try:
+            return reg.get(name=name) is not None
+        except Exception:
+            return False
+
+    def _passthrough_or_escape_block(self, seg: str) -> list:
+        """标签块原样透传，但前提是它本身可解析；否则按纯文字转义。
+
+        病态块（如 `<text>a<x</text>`）若原样留在 root，会让框架整段
+        `ET.fromstring` 失败 ⇒ 本轮一条消息都发不出去。转义成文字后内容仍在
+        历史里、且不拖垮同轮其它消息。
+        """
+        if self._is_parseable(seg):
+            # 本来就合法（含 CDATA / 注释 / PI）⇒ 逐字节原样，绝不动它
+            return [seg]
+        escaped = self._escape_specials(seg)
+        if escaped != seg and self._is_parseable(escaped):
+            # 只是裸 & / 裸 < 的问题：最小转义，保留标签结构（RootTagAction 仍生效）
+            logger.debug("标签块含裸特殊字符，已做最小转义并保留标签结构")
+            return [escaped]
+        logger.debug("散段标签块本身不可解析，已按纯文字转义（避免拖垮整轮）")
+        return [self._keep_text_parseable(seg)]
+
+    def _root_blocks_only(self, seg: str) -> list:
+        """只取散段里的已注册 root 标签块（其余内容丢弃），保持原顺序。"""
+        out = []
+        for is_block, text in self._partition_stray_segment(seg):
+            if not is_block:
+                continue
+            m = self._STRAY_SINGLE_BLOCK_RE.match(text)
+            tag = (m.group(1) or m.group(2)) if m else None
+            if tag and self._is_root_tag(tag):
+                blocks = self._passthrough_or_escape_block(text)
+                out.extend(blocks)
+        return out
+
+    def _apply_stray_policy_preserving_blocks(self, seg: str, meta) -> list:
+        """只处置散段里的**裸文字**，绝不连带删掉/转义标签块。
+
+        纯标签块（`<reasoning>…</reasoning>`、`<my_plugin>…</my_plugin>`、
+        `<ignore>…</ignore>`、`<record/>` 等）在前面 `_stray_block_tag` 分支已经
+        原样透传；这里是「标签块 + 裸文字」混在一起的散段：
+          - keep：整段本来就可解析 ⇒ 逐字节不动（不做无谓的换行/转义）；
+            不可解析 ⇒ 保留标签块、只转义裸文字，既不丢协议内容又保证整段可解析。
+          - drop / reasoning：保留标签块，只把裸文字丢弃 / 转入 reasoning_content。
+        """
+        if self.stray_text_policy == "keep" and self._is_parseable(seg):
+            return [seg]
+        pieces = self._partition_stray_segment(seg)
+        if not any(is_block for is_block, _ in pieces):
+            return self._apply_stray_text_policy(seg, meta)
+        out = []
+        for is_block, text in pieces:
+            if is_block and self._is_parseable(text):
+                out.append(text)
+                continue
+            bare = text.strip()
+            if not bare:
+                continue
+            out.extend(self._apply_stray_text_policy(bare, meta))
+        logger.debug(
+            f"散段含标签块，已只处置裸文字（保留 {sum(1 for b, _ in pieces if b)} 个标签块）")
+        return out
+
+    def _handle_stray_when_off(self, seg: str, idx: int, last_idx: int, meta) -> list:
+        """关闭「处理 msg 外杂散内容」时的散段分流（1.7.0 语义）。
+
+        - 已注册 root 标签块：原样留在 root（框架按 RootTagAction 执行）；
+        - 已注册 msg 级 / no_wrap 标签块：仅当 fix_missing_msg=true 才补包 <msg>，
+          否则原样留 root（不隐藏补包，尊重开关）；
+        - 未注册单标签块（reasoning/think 等）：原样透传（用户不可见、历史保留）；
+        - 含 [xxx] 标记的文本：按既有协议补包（merge_marker_span_msgs 控制）；
+        - 工具语法文本：永不包成消息（走 stray_text_policy）；
+        - fix_missing_msg=true：恢复 1.6.0 旧行为（仅末尾散段救回/兜底）；
+        - fix_missing_msg=false：裸文本走 stray_text_policy（keep 默认原样保留）。
+        """
+        tag = self._stray_block_tag(seg)
+        if tag:
+            if self._is_root_tag(tag):
+                # 与 _root_blocks_only/_wrap_stray_preserving_roots 对齐：root 块里的
+                # 裸 & / < 只做最小转义，不把整块降级成文字（否则 RootTagAction 失效）。
+                return self._passthrough_or_escape_block(seg)
+            if self._is_msg_tag(tag):
+                if self.fix_missing_msg:
+                    return self._fix_single_msg(f"<msg>{seg}</msg>")
+                return self._passthrough_or_escape_block(seg)
+            return self._passthrough_or_escape_block(seg)
+        if self.merge_marker_span_msgs and self._BBCODE_MARKER_RE.search(seg):
+            # [xxx] 是折扇留穗等插件的跨消息协议标记，由「合并跨消息的 [xxx] 标记对」
+            # 单独控制（默认开）；即使 fix_missing_msg 关闭也照旧补包（1.6 行为，可配置）。
+            return self._wrap_stray_preserving_roots(seg, prewrapped=True)
+        if self._looks_like_tool_syntax(seg):
+            return self._apply_stray_policy_preserving_blocks(seg, meta)
+        if self.fix_missing_msg:
+            if idx == last_idx:
+                return self._wrap_stray_preserving_roots(seg, prewrapped=False)
+            return self._root_blocks_only(seg)
+        return self._apply_stray_policy_preserving_blocks(seg, meta)
 
     def _fix_stray_segment(self, seg: str) -> list:
         """处理 msg 之外的散段，按内容身份分流（对齐框架原生语义）：
@@ -984,14 +1803,15 @@ class XmlTagFixerPlugin(BasePlugin):
         m = self._STRAY_SINGLE_BLOCK_RE.match(seg)
         if m:
             tag = m.group(1) or m.group(2)
-            if tag in self._registered_root_tags:
-                # 原样透传但过一道裸字符转义：属性/内容里的裸 & 会把框架 ET 解析炸掉
-                return [self._escape_specials(seg)]
-            if tag in self._registered_msg_tags or tag in self.no_wrap_tags:
+            if self._is_root_tag(tag):
+                # 原样透传；内容里的裸 & 由助手做最小转义（合法 CDATA/注释不动）
+                return self._passthrough_or_escape_block(seg)
+            if self._is_msg_tag(tag):
                 return self._fix_single_msg(f"<msg>{seg}</msg>")
             # 未注册：成对块内部已在前置保护转义；这里补上 attrs 与自闭合块的裸 &
-            return [self._escape_specials(seg)]
-        return self._fix_single_msg(seg)
+            return self._passthrough_or_escape_block(self._escape_specials(seg))
+        # 多块/文字混排：root 标签块留 root，其余按本开关语义包成消息
+        return self._wrap_stray_preserving_roots(seg, prewrapped=True)
 
     # ========== 裸特殊字符转义 ==========
 
@@ -1007,8 +1827,8 @@ class XmlTagFixerPlugin(BasePlugin):
 
     # ========== 原有修复逻辑 ==========
 
-    def _fix_at_tags(self, elem: ET.Element) -> None:
-        """`<at user_id="123"/>` → `<at>123</at>`。
+    def _fix_at_tags(self, elem: ET.Element) -> bool:
+        """`<at user_id="123"/>` → `<at>123</at>`。返回是否有改动。
 
         ⚠ 旧版的分支写法有死代码（`elif` 条件与 `if` 完全相同，永远进不去），
         且当 `<at>` 同时带 user_id 和文本时**静默丢弃原文本**。
@@ -1016,7 +1836,8 @@ class XmlTagFixerPlugin(BasePlugin):
         但把原文本记录到 debug 日志便于排查。
         """
         if not self.fix_at_tag_format:
-            return
+            return False
+        modified = False
         for child in elem.iter():
             if child.tag != "at":
                 continue
@@ -1027,8 +1848,10 @@ class XmlTagFixerPlugin(BasePlugin):
                 # 形如 <at user_id="123">456</at>：模型给了两个目标，以 user_id 为准
                 logger.debug(f"at 标签同时含 user_id={qq} 与文本 {child.text!r}，取 user_id")
             child.text = qq
+            modified = True
+        return modified
 
-    def _flatten_no_wrap(self, elem: ET.Element) -> None:
+    def _flatten_no_wrap(self, elem: ET.Element) -> bool:
         """把 no_wrap_tags 名单内标签里被模型错误嵌套的子标签剥成纯文本。
 
         常见错误输出：<mimo_tts><text>要说的话</text></mimo_tts>
@@ -1036,7 +1859,8 @@ class XmlTagFixerPlugin(BasePlugin):
         与 mimo 插件自带的摊平逻辑幂等，两边都开不冲突。
         """
         if not self.flatten_no_wrap_tags:
-            return
+            return False
+        modified = False
         for child in list(elem):
             if child.tag in self.no_wrap_tags:
                 if len(child):
@@ -1044,8 +1868,11 @@ class XmlTagFixerPlugin(BasePlugin):
                     for sub in list(child):
                         child.remove(sub)
                     child.text = text
+                    modified = True
             else:
-                self._flatten_no_wrap(child)
+                if self._flatten_no_wrap(child):
+                    modified = True
+        return modified
 
     def _wrap_text_in_element(self, elem: ET.Element, wrap_here: bool = True) -> bool:
         """把松散文字包进 <text>。
@@ -1255,9 +2082,10 @@ class XmlTagFixerPlugin(BasePlugin):
             modified = True
         return modified
 
-    def _convert_text_at_in_element(self, elem: ET.Element, parent: ET.Element = None) -> None:
+    def _convert_text_at_in_element(self, elem: ET.Element, parent: ET.Element = None) -> bool:
         """
         递归处理元素及其子元素，将 text 节点中的 @纯数字 替换为 at 标签。
+        返回是否有改动。
         规则：
         - @ 前后不能是字母、数字、下划线、点号
         - 数字至少 4 位（避免误转换短数字）
@@ -1271,14 +2099,16 @@ class XmlTagFixerPlugin(BasePlugin):
         再按匹配区间切段重建，上下文不再丢失。
         """
         if not self.convert_text_at_to_tag:
-            return
+            return False
 
+        modified = False
         # 先处理子节点（深度优先）
         for child in list(elem):
-            self._convert_text_at_in_element(child, elem)
+            if self._convert_text_at_in_element(child, elem):
+                modified = True
 
         if elem.tag != "text" or not elem.text:
-            return
+            return modified
 
         txt = elem.text
         domains = [d for d in (self.text_at_exclude_domains or []) if d]
@@ -1304,7 +2134,7 @@ class XmlTagFixerPlugin(BasePlugin):
             matches.append((start, end, m.group(1)))
 
         if not matches:
-            return
+            return modified
 
         new_nodes = []
         cursor = 0
@@ -1323,13 +2153,15 @@ class XmlTagFixerPlugin(BasePlugin):
             new_nodes.append(seg)
 
         if len(new_nodes) == 1 and new_nodes[0].tag == "text":
-            return
+            return modified
 
         if parent is not None:
             idx = list(parent).index(elem)
             parent.remove(elem)
             for node in reversed(new_nodes):
                 parent.insert(idx, node)
+            modified = True
+        return modified
 
     # ========== 空行分段拆消息 ==========
 
@@ -1423,7 +2255,10 @@ class XmlTagFixerPlugin(BasePlugin):
         让标记对落在同一消息中。
         """
         if not self.merge_marker_span_msgs or len(blocks) < 2:
-            return blocks
+            return list(blocks)
+        # 快路径：整段没有任何 [ 就不可能有 [xxx] 标记（clean 多消息常见路径）
+        if not any("[" in b for b in blocks):
+            return list(blocks)
         result = []
         i = 0
         n = len(blocks)
@@ -1573,6 +2408,15 @@ class XmlTagFixerPlugin(BasePlugin):
                 root.text = (root.text or "") + tail
         root.remove(child)
 
+    @staticmethod
+    def _block_may_have_debris(block: str) -> bool:
+        """低成本预检：块里是否可能出现孤儿闭合符/工具截断 token。"""
+        if not block:
+            return False
+        folded = block.lower()
+        return ("</" in block or "&lt;/" in block or "&#" in block
+                or any(x in folded for x in _VISIBLE_TOOL_FRAGMENT_MARKERS))
+
     def _clean_orphan_debris_blocks(self, blocks: list) -> list:
         """在最终可见 `<text>` 层清理孤儿残片；未命中块逐字节原样返回。
 
@@ -1583,12 +2427,11 @@ class XmlTagFixerPlugin(BasePlugin):
             return blocks
         result = []
         for block in blocks:
-            if not any(x in block for x in ("&lt;", "&gt;", "&#")):
-                # 只有可能出现工具词时才进入 ET 检查；普通长消息不做全文 regex 扫描。
-                folded = block.lower()
-                if not any(x in folded for x in _VISIBLE_TOOL_FRAGMENT_MARKERS):
-                    result.append(block)
-                    continue
+            # 低成本预检：只有可能出现孤儿闭合符/工具截断 token 时才进入 ET 解析。
+            # （&gt; 单独出现不触发；常见正文里的 &gt; 不再被无谓 parse）
+            if not self._block_may_have_debris(block):
+                result.append(block)
+                continue
             try:
                 root = ET.fromstring(block)
             except ET.ParseError:
@@ -1672,6 +2515,7 @@ class XmlTagFixerPlugin(BasePlugin):
 
         original = msg_str
         msg_str = self._escape_specials(msg_str)
+        changed = (msg_str != original)
 
         has_poke = "<poke" in msg_str and "</poke>" in msg_str
         has_text = "<text" in msg_str and "</text>" in msg_str
@@ -1715,25 +2559,35 @@ class XmlTagFixerPlugin(BasePlugin):
                 stripped = msg_str.strip()
                 if not stripped.startswith("<msg"):
                     msg_str = f"<msg>{msg_str}</msg>"
+                    changed = True
             try:
                 root = ET.fromstring(msg_str)
                 if root.tag == "msg":
-                    self._fix_at_tags(root)
+                    modified = changed
+                    if self._fix_at_tags(root):
+                        modified = True
                     # ★ 必须早于 _extract_at_from_text / _wrap_text_in_element：
                     # 后两者会调整子元素顺序，届时已无法重建正确的文本顺序
-                    self._lift_nested_text_content(root)
-                    if self.extract_at_from_text:
-                        self._extract_at_from_text(root)
-                    self._flatten_no_wrap(root)
-                    self._wrap_text_in_element(root)
-                    self._convert_text_at_in_element(root, None)
+                    if self._lift_nested_text_content(root):
+                        modified = True
+                    if self.extract_at_from_text and self._extract_at_from_text(root):
+                        modified = True
+                    if self._flatten_no_wrap(root):
+                        modified = True
+                    if self._wrap_text_in_element(root):
+                        modified = True
+                    if self._convert_text_at_in_element(root, None):
+                        modified = True
                     split_results = self._split_blank_lines(root)
                     if split_results is not None:
                         return split_results
+                    # ★ 无命中字节保真：没有任何改动时返回原始字符串，不重序列化
+                    if not modified:
+                        return [original]
                     fixed = ET.tostring(root, encoding="unicode", method="xml")
                     return [fixed]
                 else:
-                    return [msg_str]
+                    return [msg_str if changed else original]
             except ET.ParseError as e:
                 logger.debug(f"解析单个 msg 失败: {e}")
                 return self._fallback_wrap(original)
@@ -1745,16 +2599,29 @@ class XmlTagFixerPlugin(BasePlugin):
             tm = getattr(self.ctx, "tool_mgr", None)
             ts = getattr(tm, "tool_set", None)
             tools = getattr(ts, "tools", None) or []
-            names = {getattr(t, "name", None) for t in tools} - {None}
+            if isinstance(tools, dict):
+                names = set(tools.keys())
+                names |= {getattr(t, "name", None) for t in tools.values()}
+                names.discard(None)
+            else:
+                names = {getattr(t, "name", None) for t in tools} - {None}
         except Exception:
             pass
         return names - set(self._registered_msg_tags) - set(self._registered_root_tags)
 
     def fix_xml(self, xml_str: str) -> str:
         """入口：反斜杠形态有歧义时跑两条路径，选更能保住消息的那条。"""
+        return self.fix_xml_with_meta(xml_str)[0]
+
+    def fix_xml_with_meta(self, xml_str: str):
+        """同 fix_xml，但额外返回被移出 text_response 的裸文本（stray_text_policy=reasoning 用）。"""
+        meta: list = []
         if self.strip_tool_debris:
             try:
-                from .tool_rescue import strip_tool_debris
+                try:
+                    from .tool_rescue import strip_tool_debris
+                except ImportError:
+                    from tool_rescue import strip_tool_debris
                 xml_str = strip_tool_debris(xml_str, known_tools=self._known_tool_names())
             except Exception:
                 logger.exception("[xml_tag_fixer] 工具碎片清理异常（忽略，继续后续修复）")
@@ -1762,10 +2629,15 @@ class XmlTagFixerPlugin(BasePlugin):
         if self.fix_backslash_tags and _BACKSLASH_TAG_RE.search(xml_str):
             restored_raw = self._apply_backslash_tags(xml_str)
             if restored_raw != xml_str:
-                keep_token = self._fix_xml_core(xml_str)          # 当作正文，保留 token
-                as_tag = self._fix_xml_core(restored_raw)         # 当作真标签
-                return self._pick_backslash_interpretation(keep_token, as_tag)
-        return self._fix_xml_core(xml_str)
+                keep_meta: list = []
+                tag_meta: list = []
+                keep_token = self._fix_xml_core(xml_str, keep_meta)   # 当作正文，保留 token
+                as_tag = self._fix_xml_core(restored_raw, tag_meta)   # 当作真标签
+                chosen = self._pick_backslash_interpretation(keep_token, as_tag, raw=xml_str)
+                if chosen == keep_token:
+                    return chosen, keep_meta
+                return chosen, tag_meta
+        return self._fix_xml_core(xml_str, meta), meta
 
     @staticmethod
     def _count_msgs(xml_text: str) -> int:
@@ -1774,37 +2646,98 @@ class XmlTagFixerPlugin(BasePlugin):
         except Exception:
             return -1
 
-    def _pick_backslash_interpretation(self, keep_token: str, as_tag: str) -> str:
-        r"""`<\/msg>` 有两种解释：模型打错的真闭合标签 / 正文里讨论的术语。
+    def _backslash_is_literal(self, raw: str) -> bool:
+        r"""按 token 在**原文**里的位置判断它更像「正文里讨论的字面量」还是「打错的真标签」。
 
-        判据（按优先级）：
-        1. 「当作真标签」不可解析而「保留 token」可解析
-           ⇒ 还原会弄坏结果，保留 token（它其实是正文）；
-        2. 「当作真标签」把消息**切碎成更多条**
-           ⇒ 说明它并不是在闭合当前结构，而是正文里的字面量，保留 token；
-        3. 否则 ⇒ 按真标签处理（这正是用户遇到的现象：末尾冒 <\/msg> 乱码）。
+        与配置无关（不再看策略处理后的结果，避免 fix_missing_msg / strip_reasoning_block
+        把散文字包进 <msg> 后判据失效）：
+
+        - 闭合 `<\/x>`：后面紧跟同一段文字（到下一个 `<` 之前还有非空白）
+          ⇒ 是在讨论这个写法，例如 `讨论 <\/msg> 的写法` ⇒ 字面量。
+          后面直接是标签或结尾 ⇒ 是忘写闭合的打错，例如 `你好<\/msg>`、`</text><\/msg>\n<msg>`。
+        - 开口 `<\x>`：前面是普通文字（不是标签结尾 `>`、也不是开头）
+          ⇒ 是在正文里提到它，例如 `使用 <\msg> 标记` ⇒ 字面量。
+          位于开头或紧跟 `>` ⇒ 是模型把新消息的开口写错了，例如 `<\msg><text>hi</text></msg>`。
+        """
+        for m in _BACKSLASH_TAG_RE.finditer(raw):
+            prefix = raw[:m.start()]
+            suffix = raw[m.end():]
+            nxt = suffix.find("<")
+            after = (suffix if nxt == -1 else suffix[:nxt]).strip()
+            if m.group(1):                      # 闭合 <\/x>
+                if after:
+                    return True
+            else:                               # 开口 <\x>
+                stripped = prefix.rstrip()
+                if stripped and not stripped.endswith(">"):
+                    return True
+        return False
+
+    def _pick_backslash_interpretation(self, keep_token: str, as_tag: str, raw: str = None) -> str:
+        r"""`<\/msg>`、`<\msg>` 有两种解释：模型打错的真标签 / 正文里讨论的术语。
+
+        判据（按优先级，全部与配置无关）：
+        1. 「当作真标签」不可解析而「保留 token」可解析 ⇒ 保留 token；
+        2. token 位置是**字面量形态**（见 _backslash_is_literal）⇒ 保留 token；
+        3. 还原后把内容切到 msg 外（有实质散文字）⇒ 保留 token（切碎）；
+        4. 否则 ⇒ 按真标签处理（用户截图里的现象：末尾冒 <\/msg> 乱码、
+           或第二条消息开口写成 <\msg>）。
         """
         keep_ok = self._is_parseable(keep_token)
         tag_ok = self._is_parseable(as_tag)
         if keep_ok and not tag_ok:
             logger.debug("反斜杠标签还原后不可解析，按正文处理（保留 token）")
             return keep_token
+        if raw and self._backslash_is_literal(raw):
+            logger.debug("反斜杠 token 出现在正文语境（位置判据），按字面量保留")
+            return keep_token
         if keep_ok and tag_ok:
+            # 只有「keep 路径本来就有消息」时，还原把内容切到消息外才算切碎；
+            # keep 路径一条消息都没有时（默认不补 msg 的裸文本 + <\/msg> 尾巴），
+            # 没有可切的东西，应当还原（1.6.0 也是还原的）。
+            if "<msg" in keep_token and self._has_meaningful_stray(as_tag):
+                logger.debug("反斜杠标签还原会把内容切到消息外，按正文处理（保留 token）")
+                return keep_token
             n_keep = self._count_msgs(keep_token)
             n_tag = self._count_msgs(as_tag)
-            if n_keep >= 0 and n_tag > n_keep:
-                logger.debug("反斜杠标签会切碎消息，按正文处理（保留 token）")
-                return keep_token
+            if n_tag > max(n_keep, 0):
+                logger.debug("反斜杠标签还原为真标签（新增干净消息，无内容外泄）")
+                return as_tag
         return as_tag
 
-    def _fix_xml_core(self, xml_str: str) -> str:
-        # ★ 这两步都必须**无条件**执行，不能受总开关影响：
-        #   它们的职责是"防止坏结构破坏解析 / 防止草稿被当真消息"，
-        #   属于结构保护，不决定内容对外可见性（可见性由散段分流决定）。
-        #   实测把 _protect_stray_blocks 放进开关内会让 OFF 泄漏 reasoning 里的草稿。
-        xml_str = self._handle_unclosed_tail(xml_str)
+    def _has_meaningful_stray(self, xml_text: str) -> bool:
+        """msg 外是否有**实质散文字**（会被策略包出去或丢掉的文字）。
+
+        排除：仅由标签残片构成的尾巴、以及已注册 root 标签块（`<ignore>` /
+        `<wake_extend>` 等）——它们是合法结构，不是「被切碎的内容」。
+        """
+        try:
+            root = ET.fromstring(f"<root>{xml_text}</root>")
+        except Exception:
+            return True
+        parts = []
+        if root.text:
+            parts.append(root.text)
+        for child in root:
+            if child.tag != "msg" and not self._is_root_tag(child.tag):
+                parts.append("".join(child.itertext()))
+            if child.tail:
+                parts.append(child.tail)
+        text = "".join(parts)
+        cleaned = re.sub(r"</?[A-Za-z][^<>]*>", "", text)
+        return bool(cleaned.strip())
+
+    def _fix_xml_core(self, xml_str: str, meta=None) -> str:
+        orig_input = xml_str
+        input_parseable = self._is_parseable(xml_str)
+        # ★ 结构保护无条件执行，不能受总开关影响：
+        #   - 已可解析时跳过 _handle_unclosed_tail（合法 XML 不存在未闭合标签）
+        #   - _protect_stray_blocks 防止 reasoning 里的草稿被当真消息
+        if not input_parseable:
+            xml_str = self._handle_unclosed_tail(xml_str)
         xml_str = self._protect_stray_blocks(xml_str)
         xml_str = self._fix_double_brackets_safe(xml_str)
+        pre_changed = (xml_str != orig_input)
 
         if xml_str.strip().startswith("[") and ("Error" in xml_str or "error" in xml_str):
             return xml_str
@@ -1814,42 +2747,53 @@ class XmlTagFixerPlugin(BasePlugin):
         segments = self._split_msg_segments(xml_str)
 
         fixed_blocks = []
+        noop = not pre_changed
         last_idx = len(segments) - 1
-        for i, (is_msg, seg) in enumerate(segments):
-            seg = seg.strip()
+        for i, (is_msg, seg_raw) in enumerate(segments):
+            seg = seg_raw.strip()
             if not seg:
                 continue
             if is_msg:
-                fixed_blocks.extend(self._fix_single_msg(seg))
+                out_blocks = self._fix_single_msg(seg)
+                if out_blocks != [seg]:
+                    noop = False
+                fixed_blocks.extend(out_blocks)
             elif self.handle_stray_content:
-                fixed_blocks.extend(self._fix_stray_segment(seg))
-            elif self._passes_through_when_off(seg):
-                # 关闭总开关时的散段分流：
-                #   ① 未注册标签块（reasoning/think）→ **原样透传**。
-                #      框架对 root 级未注册标签本来就是「静默跳过」——
-                #      用户看不到，但原文进记忆。保留它能让模型在历史里
-                #      看到自己用 <reasoning> 包规划的范例，约定不丢
-                #      （v1.2.1 正是为这个才从"剥离"改成"保留"）。
-                #      ⚠ 前置的 _protect_stray_blocks 已把内部草稿 <msg> 转义，
-                #        所以透传不会让草稿被误发。
-                #   ② 忘带 msg 的已注册功能标签（语音/图片/@/表情）→ 补包。
-                #      它们是真修复目标，丢弃属于功能静默丢失。
-                #   ③ 含 [xxx] 标记的文本 → 补包，保折扇留穗等插件的跨消息协议。
-                tag = self._stray_block_tag(seg)
-                if tag and tag not in self._registered_msg_tags \
-                        and tag not in self._registered_root_tags \
-                        and tag not in self.no_wrap_tags:
-                    logger.debug(f"原样透传未注册标签 <{tag}>（用户不可见、原文进记忆）")
-                    fixed_blocks.append(seg)
-                else:
-                    logger.debug(f"补包散段的功能内容 <{tag}>（散段处理已关闭）")
-                    fixed_blocks.extend(self._fix_single_msg(f"<msg>{seg}</msg>"))
-            elif i == last_idx:
-                # 开关关闭时保持旧行为：只有末尾残余散段会被救回，其余丢弃
-                fixed_blocks.extend(self._fix_single_msg(seg))
+                out_blocks = self._fix_stray_segment(seg)
+                if out_blocks != [seg]:
+                    noop = False
+                fixed_blocks.extend(out_blocks)
             else:
-                logger.debug(f"已丢弃 msg 外的散段: {seg[:60]}")
-        fixed_blocks = self._merge_marker_spanning_blocks(fixed_blocks)
+                out_blocks = self._handle_stray_when_off(seg, i, last_idx, meta)
+                if out_blocks != [seg]:
+                    noop = False
+                fixed_blocks.extend(out_blocks)
+
+        # ★ 跨消息 [xxx] 标记对合并：必须在 noop 判定之前做 ——
+        #   两端都是良构 <msg> 时 noop=True，若先走字节保真捷径，折扇留穗依赖的
+        #   合并会被静默跳过（1.6.0 是每次都合并的）。
+        _merged_blocks = self._merge_marker_spanning_blocks(fixed_blocks)
+        if _merged_blocks != fixed_blocks:
+            fixed_blocks = _merged_blocks
+            noop = False
+
+        # ★ 无命中字节保真：没有任何修复动作时原样返回（不改写块间空白/不重序列化）。
+        #   但输入本身不可解析时绝不能走这条捷径 —— 段内 strip() 会吃掉
+        #   \x0b/\x0c 这类非法字符，逐段比较看不出差异，原样返回会拖垮整轮。
+        if noop and input_parseable:
+            if not any(self._block_may_have_debris(b) for b in fixed_blocks):
+                return orig_input
+            cleaned_blocks = self._clean_orphan_debris_blocks(fixed_blocks)
+            if cleaned_blocks == fixed_blocks:
+                return orig_input
+            fixed_blocks = cleaned_blocks
+            result = "\n".join(fixed_blocks)
+            if not self._is_parseable(result):
+                logger.warning("最终结果仍不可解析，启用总闸门兜底")
+                result = self._last_resort(result)
+                if result:
+                    result = "\n".join(self._clean_orphan_debris_blocks([result]))
+            return result
 
         # ---- 逐块闸门：任何单块不可解析都不能进入最终结果 ----
         # 框架只有一次 ET.fromstring 机会，一块坏 = 整轮零消息。
@@ -1880,16 +2824,55 @@ class XmlTagFixerPlugin(BasePlugin):
     async def on_llm_response(self, event: KiraMessageBatchEvent, resp: LLMResponse):
         if not self.enabled:
             return
+        # 子代理文本不是 IM 输出契约，任何来源的子代理事件都跳过：
+        #  - 市场 `subagent` 插件会把子代理结果广播到 ON_LLM_RESPONSE（带 is_subagent_stub 标记）；
+        #  - 框架官方 `SubAgentEvent`（KiraMessageBatchEvent 子类，多一个 agent_session 字段）
+        #    目前不经插件钩子派发，但若将来（或第三方）派发，也不应改写子代理纯文本结论里的 < / &。
+        try:
+            extra = getattr(event, "extra", None) or {}
+            if getattr(event, "is_subagent_stub", False) or extra.get("_subagent_stub"):
+                return
+            if type(event).__name__ == "SubAgentEvent" or (
+                    getattr(event, "agent_session", None) is not None):
+                return
+        except Exception:
+            pass
+        try:
+            sid = getattr(event, "sid", None)
+            if sid is not None:
+                cached = self._tag_cache.get(str(sid))
+                if cached:
+                    self._registered_msg_tags = set(cached[0])
+                    self._registered_root_tags = set(cached[1])
+                    ref = cached[2] if len(cached) > 2 else None
+                    self._live_tag_set = ref() if callable(ref) else ref
+                else:
+                    # 没缓存（新会话 / 被淘汰）：不能沿用上一次请求的 tag_set
+                    self._live_tag_set = None
+            else:
+                self._live_tag_set = None       # 事件没有 sid：同样不沿用
+        except Exception:
+            pass
         self._try_attach_stream_peers()
         if self.only_final and resp.tool_calls:
             return
         if not resp.text_response:
             return
         original = resp.text_response
-        fixed = self.fix_xml(original)
+        fixed, meta = self.fix_xml_with_meta(original)
         if fixed != original:
             resp.text_response = fixed
-            logger.debug("已修复 XML 结构（转义特殊字符、补全标签、摊平/拆分消息块）")
+            logger.debug("已修复 XML 输出（转义/补包/摊平/拆分按需执行）")
+        if meta and self.stray_text_policy == "reasoning":
+            try:
+                extra = "\n".join(t for t in meta if t and t.strip())
+                if extra:
+                    current = getattr(resp, "reasoning_content", "") or ""
+                    resp.reasoning_content = (current + ("\n" if current else "") + extra)
+                    logger.debug("已把 %d 段 msg 外裸文本转入 reasoning_content", len(meta))
+            except Exception:
+                logger.debug("[xml_tag_fixer] 裸文本转入 reasoning_content 失败（忽略）",
+                             exc_info=True)
 
     # ========== 语音消息格式自动修复（移植自 MiMo TTS 插件）==========
 
@@ -1915,7 +2898,17 @@ class XmlTagFixerPlugin(BasePlugin):
                     new_actions.append(action)
                     continue
                 changed = True
-                new_actions.extend(self._split_voice_chain(action))
+                parts = self._split_voice_chain(action)
+                if parts:
+                    # 复用原始 MessageChain 对象承载第一段：框架只给「解析器创建的
+                    # 原始链」回写平台 message_id（output_parser._nodes 按对象身份）。
+                    # 全部新建对象会让语音消息在历史里丢掉 message_id（引用回复/对账失效）。
+                    try:
+                        action.message_list[:] = parts[0].message_list
+                        parts[0] = action
+                    except Exception:
+                        logger.debug("语音拆分复用原链失败（忽略，按新建链处理）", exc_info=True)
+                new_actions.extend(parts)
             if changed:
                 actions[:] = new_actions
                 logger.debug("已自动修复语音消息格式（语音单条发送，不带@/回复）")
@@ -1931,6 +2924,9 @@ class XmlTagFixerPlugin(BasePlugin):
         """
         runs = []  # 按原始顺序的元素分组：语音单独一组，其余连续成组
         run = []
+        if not any(isinstance(e, Record) for e in chain.message_list):
+            # 没有语音：原样返回原链（不制造空列表，避免误用方丢消息）
+            return [chain]
         for e in chain.message_list:
             if isinstance(e, Record):
                 if run:

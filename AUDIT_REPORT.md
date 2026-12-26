@@ -1,5 +1,9 @@
 # XML 标签修复器插件 — 审计报告与可执行对齐方案
 
+> ⚠ **历史快照**：本文写于 v1.4.0 → v1.5.x 时期。1.7.0 已调整多项默认值
+> （`fix_missing_msg` 默认关、`tool_tag_rescue` 默认开、`stray_text_policy` 等）
+> 与测试计数/行为细节，**当本文与 README 冲突时以 README 为准**。
+
 **仓库**：`znq19/KiraAI_xml_tag_fixer_plugin`
 **基线**：v1.4.0（`8ac2f37`）
 **目标**：v1.5.0
