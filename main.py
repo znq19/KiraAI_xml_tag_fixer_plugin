@@ -1271,9 +1271,9 @@ class XmlTagFixerPlugin(BasePlugin):
         """
         tag = self._stray_block_tag(seg)
         if tag:
-            if tag in self._registered_root_tags:
+            if self._is_root_tag(tag):
                 return True
-            if tag in self._registered_msg_tags or tag in self.no_wrap_tags:
+            if self._is_msg_tag(tag):
                 return True
             # 未注册标签块（reasoning/think 等）：**也保留**，但处理方式不同 ——
             # 由调用方原样透传（框架对其"静默跳过"：用户看不到，原文进记忆），
@@ -1391,8 +1391,6 @@ class XmlTagFixerPlugin(BasePlugin):
         <msg>，root 标签降级成 msg 子元素，丢失 RootTagAction 在发送阶段按序
         执行的语义。这里按原顺序拆分：文本块照旧包消息，root 标签块留在 root。
         """
-        if not self._registered_root_tags:
-            return self._fix_single_msg(f"<msg>{seg}</msg>" if prewrapped else seg)
         pieces = self._partition_stray_segment(seg)
         if not any(is_block for is_block, _ in pieces):
             return self._fix_single_msg(f"<msg>{seg}</msg>" if prewrapped else seg)
@@ -1408,18 +1406,40 @@ class XmlTagFixerPlugin(BasePlugin):
                 out.extend(self._fix_single_msg(f"<msg>{text}</msg>" if prewrapped else text))
 
         for is_block, text in pieces:
-            if is_block and self._is_parseable(text):
+            if is_block:
                 m = self._STRAY_SINGLE_BLOCK_RE.match(text)
                 tag = (m.group(1) or m.group(2)) if m else None
-                if tag and tag in self._registered_root_tags:
+                if tag and self._is_root_tag(tag):
+                    # root 标签块永远留 root：内容里有裸 & 等不可解析字符时只做转义，
+                    # 绝不降级成文本塞进 <msg>（那会丢掉 RootTagAction 语义）
                     flush()
-                    out.append(self._escape_specials(text))
+                    out.append(text if self._is_parseable(text) else self._escape_specials(text))
                     continue
             buf.append(text)
         flush()
         # ★ 绝不返回未处理的原始段：那会绕过逐块可解析闸门，把不可解析内容塞回结果
         #   （框架 ET 解析失败 ⇒ 本轮 0 条消息）。无有效内容时按旧语义丢弃。
         return out
+
+    def _is_root_tag(self, name: str) -> bool:
+        """是否已注册的 root 级标签。缓存为空（还没跑过 ON_LLM_REQUEST）时实时查全局表。"""
+        if name in self._registered_root_tags:
+            return True
+        try:
+            from core.tag import tag_registry
+            return tag_registry.get_root(name=name) is not None
+        except Exception:
+            return False
+
+    def _is_msg_tag(self, name: str) -> bool:
+        """是否已注册的 msg 级标签（或 no_wrap 名单成员）。同样带全局表兜底。"""
+        if name in self._registered_msg_tags or name in self.no_wrap_tags:
+            return True
+        try:
+            from core.tag import tag_registry
+            return tag_registry.get(name=name) is not None
+        except Exception:
+            return False
 
     def _passthrough_or_escape_block(self, seg: str) -> list:
         """标签块原样透传，但前提是它本身可解析；否则按纯文字转义。
@@ -1435,16 +1455,14 @@ class XmlTagFixerPlugin(BasePlugin):
 
     def _root_blocks_only(self, seg: str) -> list:
         """只取散段里的已注册 root 标签块（其余内容丢弃），保持原顺序。"""
-        if not self._registered_root_tags:
-            return []
         out = []
         for is_block, text in self._partition_stray_segment(seg):
-            if not is_block or not self._is_parseable(text):
+            if not is_block:
                 continue
             m = self._STRAY_SINGLE_BLOCK_RE.match(text)
             tag = (m.group(1) or m.group(2)) if m else None
-            if tag and tag in self._registered_root_tags:
-                out.append(self._escape_specials(text))
+            if tag and self._is_root_tag(tag):
+                out.append(text if self._is_parseable(text) else self._escape_specials(text))
         return out
 
     def _apply_stray_policy_preserving_blocks(self, seg: str, meta) -> list:
@@ -1489,9 +1507,9 @@ class XmlTagFixerPlugin(BasePlugin):
         """
         tag = self._stray_block_tag(seg)
         if tag:
-            if tag in self._registered_root_tags:
+            if self._is_root_tag(tag):
                 return self._passthrough_or_escape_block(seg)
-            if tag in self._registered_msg_tags or tag in self.no_wrap_tags:
+            if self._is_msg_tag(tag):
                 if self.fix_missing_msg:
                     return self._fix_single_msg(f"<msg>{seg}</msg>")
                 return self._passthrough_or_escape_block(seg)
@@ -1521,10 +1539,10 @@ class XmlTagFixerPlugin(BasePlugin):
         m = self._STRAY_SINGLE_BLOCK_RE.match(seg)
         if m:
             tag = m.group(1) or m.group(2)
-            if tag in self._registered_root_tags:
+            if self._is_root_tag(tag):
                 # 原样透传但过一道裸字符转义：属性/内容里的裸 & 会把框架 ET 解析炸掉
                 return self._passthrough_or_escape_block(self._escape_specials(seg))
-            if tag in self._registered_msg_tags or tag in self.no_wrap_tags:
+            if self._is_msg_tag(tag):
                 return self._fix_single_msg(f"<msg>{seg}</msg>")
             # 未注册：成对块内部已在前置保护转义；这里补上 attrs 与自闭合块的裸 &
             return self._passthrough_or_escape_block(self._escape_specials(seg))
@@ -2450,6 +2468,14 @@ class XmlTagFixerPlugin(BasePlugin):
                     noop = False
                 fixed_blocks.extend(out_blocks)
 
+        # ★ 跨消息 [xxx] 标记对合并：必须在 noop 判定之前做 ——
+        #   两端都是良构 <msg> 时 noop=True，若先走字节保真捷径，折扇留穗依赖的
+        #   合并会被静默跳过（1.6.0 是每次都合并的）。
+        _merged_blocks = self._merge_marker_spanning_blocks(fixed_blocks)
+        if _merged_blocks != fixed_blocks:
+            fixed_blocks = _merged_blocks
+            noop = False
+
         # ★ 无命中字节保真：没有任何修复动作时原样返回（不改写块间空白/不重序列化）。
         #   但输入本身不可解析时绝不能走这条捷径 —— 段内 strip() 会吃掉
         #   \x0b/\x0c 这类非法字符，逐段比较看不出差异，原样返回会拖垮整轮。
@@ -2467,8 +2493,6 @@ class XmlTagFixerPlugin(BasePlugin):
                 if result:
                     result = "\n".join(self._clean_orphan_debris_blocks([result]))
             return result
-
-        fixed_blocks = self._merge_marker_spanning_blocks(fixed_blocks)
 
         # ---- 逐块闸门：任何单块不可解析都不能进入最终结果 ----
         # 框架只有一次 ET.fromstring 机会，一块坏 = 整轮零消息。
@@ -2562,7 +2586,17 @@ class XmlTagFixerPlugin(BasePlugin):
                     new_actions.append(action)
                     continue
                 changed = True
-                new_actions.extend(self._split_voice_chain(action))
+                parts = self._split_voice_chain(action)
+                if parts:
+                    # 复用原始 MessageChain 对象承载第一段：框架只给「解析器创建的
+                    # 原始链」回写平台 message_id（output_parser._nodes 按对象身份）。
+                    # 全部新建对象会让语音消息在历史里丢掉 message_id（引用回复/对账失效）。
+                    try:
+                        action.message_list[:] = parts[0].message_list
+                        parts[0] = action
+                    except Exception:
+                        logger.debug("语音拆分复用原链失败（忽略，按新建链处理）", exc_info=True)
+                new_actions.extend(parts)
             if changed:
                 actions[:] = new_actions
                 logger.debug("已自动修复语音消息格式（语音单条发送，不带@/回复）")

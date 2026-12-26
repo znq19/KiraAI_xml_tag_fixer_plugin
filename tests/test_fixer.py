@@ -444,6 +444,23 @@ def test_voice_split():
     check("语音单独成链", sum(1 for g in r if g == ["Record"]) == 1, f"{r}")
     check("拆分不产生空链", all(g for g in r), f"{r}")
 
+    # 语音拆分后第一段必须复用原始 MessageChain 对象：
+    # 框架 output_parser._nodes 按对象身份给链回写 message_id，
+    # 全新建对象会让语音消息在历史里丢掉平台 message_id。
+    import asyncio as _asyncio
+    from core.chat.message_elements import Text as _Text
+    orig = MessageChain([_Text("先说一句"), Record("http://example.com/x.mp3"), _Text("再说一句")])
+    acts = [orig]
+    _asyncio.run(_mk().fix_voice_format(None, acts))
+    check("语音拆分复用原链对象（message_id 可回写）", bool(acts) and acts[0] is orig,
+          f"{[id(a) for a in acts]} orig={id(orig)}")
+    check("原链内容被改写为第一段",
+          [type(e).__name__ for e in orig.message_list] == ["Text"], orig.message_list)
+    check("其余段为新建链且语音仍独立",
+          any([type(e).__name__ for e in c.message_list] == ["Record"]
+              for c in acts if c is not orig),
+          [[type(e).__name__ for e in c.message_list] for c in acts])
+
 
 # ============================================================
 # 8. 开关都要真的生效

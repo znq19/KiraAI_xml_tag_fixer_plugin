@@ -27,6 +27,7 @@
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import re
 import uuid
@@ -159,6 +160,11 @@ def _has_any_candidate(text: str, known_tools=None) -> bool:
             or "tool_calls" in low):
         return True
     return _known_tool_hit(text, known_tools or ())
+
+
+#: 本次 translate 生效的请求级工具容器（None=回退全局工具表）。
+#: 用 ContextVar 而不是实例属性：同一事件循环里多个 await 间不会串，线程也互不干扰。
+_REQ_TOOLS: contextvars.ContextVar = contextvars.ContextVar("xtf_req_tools", default=None)
 
 
 def _request_tool_container(request):
@@ -360,14 +366,17 @@ class ToolRescue:
     _MARK = "_xtf_rescue_patch"
     _WRAP_MARK = "_xtf_rescue_wrapped"
 
+    @property
+    def _req_tools(self):
+        """当前上下文生效的请求级工具容器（只读；写入走 translate 的 ContextVar token）。"""
+        return _REQ_TOOLS.get()
+
     def __init__(self, plugin):
         self.plugin = plugin
         self._patched_cls = None
         self._installed = False
         self._terminated = False
         self._wrapped_clients: list[dict[str, Any]] = []
-        #: 本次 translate 生效的请求级工具容器（None=回退全局工具表）
-        self._req_tools = None
 
     # ───────────────────────────── 安装 / 卸载 ─────────────────────────────
     def install(self) -> bool:
@@ -610,15 +619,14 @@ class ToolRescue:
         text = getattr(resp, "text_response", None) or ""
         if not text:
             return False
-        prev = self._req_tools
         # 只有当请求里能解析出**明确的工具名集合**时才按请求收紧；
         # 拿不到名字（老接口/桩请求）就回退全局工具表，保持原有搭救能力。
         container = _request_tool_container(request)
-        self._req_tools = container if _request_tool_names(container) else None
+        token = _REQ_TOOLS.set(container if _request_tool_names(container) else None)
         try:
             return self._translate_inner(resp, text)
         finally:
-            self._req_tools = prev
+            _REQ_TOOLS.reset(token)
 
     def _translate_inner(self, resp, text) -> bool:
         names = self._tool_names()
@@ -649,7 +657,7 @@ class ToolRescue:
             return None
 
     def _tool_names(self) -> set:
-        req_names = _request_tool_names(self._req_tools)
+        req_names = _request_tool_names(_REQ_TOOLS.get())
         if req_names:
             return req_names
         try:
@@ -922,7 +930,7 @@ class ToolRescue:
         if name in (self.plugin.rescue_deny or []):
             return False
         # 请求级优先：只认这次请求真给了模型的工具（子代理/过滤工具集场景）
-        container = self._req_tools
+        container = _REQ_TOOLS.get()
         if container is None:
             tm = getattr(self.plugin.ctx, "tool_mgr", None)
             container = getattr(tm, "tool_set", None)
@@ -1030,7 +1038,7 @@ class ToolRescue:
         拿不到 schema 时返回 {}（与历史行为一致：required 校验退化为宽容通过），
         但会打 debug 便于排查「工具存在却读不到 schema」的情况。
         """
-        for container in (self._req_tools, self._global_tool_set()):
+        for container in (_REQ_TOOLS.get(), self._global_tool_set()):
             params = self._extract_parameters(self._find_tool(container, name))
             if params:
                 return params

@@ -25,7 +25,7 @@
   - 新增 **Harmony 频道** 搭救：`<|channel|>commentary to=functions.工具名 <|constrain|>json {...}`，支持一段响应多个调用；`analysis`/`final` 不执行工具调用。
   - 新增 **残引号/缺闭合 XML** 搭救：`<read_media">`、`<media_ids" string="false">`、闭合标签带属性、缺外层 `</read_media>`（截到最后一个参数闭合）、`functions.` 前缀、转义形态 `&lt;tool&gt;…&lt;/tool&gt;`。
   - 误伤保护：请求真的带工具；工具已注册且非输出标签且不在黑名单；`<msg>` 内、代码围栏（含未闭合）、行内代码内不碰；新增松散形态要求**行首** + 闭合参数 + schema 通过；已有原生 `tool_calls` 只剥残片不注入；同轮同参数去重；只剪被救块，周围文本按 `stray_text_policy` 处理。
-  - 无命中快路径：38KB 无工具输出 `translate` 11.4ms → 0.6ms。
+  - 无命中快路径：38KB 无工具输出 `translate` 11.4ms → 约 0.4–0.6ms（随设备负载浮动）。
 - **KiraAI v3.5.4 兼容修复**：
   - `ON_LLM_REQUEST` 时 `tag_set` 尚为空（`tag_registry` 之后才注册进 tag_set）→ 已注册标签缓存改为 `tag_set ∪ tag_registry` 并集，不再被空集合覆盖（修复插件自定义 msg 标签/内置标签漏补、漏保护）。
   - 修复已注册 root 标签（`ignore`/`wake_extend` 等）被误包进 `<msg>` 的 bug。
@@ -34,7 +34,7 @@
 - **性能 / 缓存 / 稳定性**：
   - 无命中字节保真：没有任何修复动作时返回原始字符串（不再插入块间换行/重序列化，`<msg/>`、`>`、实体保持原样），不改写 assistant 历史、保护 prompt 前缀缓存。
   - 已可解析时跳过 `_handle_unclosed_tail`；`_find_matching_close` 正则缓存；去掉已成功块的重复 `_is_parseable`；孤儿残片预检；`strip_tool_debris` 无命中快路径。
-  - 实测：clean 1 条 44µs、8 条 263µs、40 条 1.12ms（1.6.0 分别为 54µs / 348µs / 2.01ms）；无命中 100% 字节一致。
+  - 实测（p50，随设备负载有 ±30% 浮动）：clean 1 条约 30–44µs、8 条约 145–230µs、40 条（含 `<at user_id>` 规范化）约 1.3–1.6ms；1.6.0 同条件约 54µs / 348µs / 2.01ms；无命中输出 100% 逐字节一致。
   - `strip_tool_debris` 保护未闭合代码围栏；terminate 时还原被本插件关闭的 MiMo `auto_format_fix`；`_callable_contains` / `_wrap_client` 深度加固。
 - **硬审计加固（复审后追加）**：
   - 开启「补全缺失的msg标签」或「处理 msg 外杂散内容」时，多块散段里的已注册 root 标签（`<ignore>`/`<wake_extend>`/`<poke_ignore>`）也保持留在 root 级，不再被整段包进 `<msg>` 丢失发送阶段执行语义。
@@ -44,6 +44,12 @@
   - 未闭合 root 标签处理加速：2000 个未闭合已注册标签 870ms → 约 6ms（先按标签统计开/闭数量，仅必要时做深度配对）。
   - 补 `run_tests.sh`：全量自检并行跑（每套件独立 cwd 与日志目录，避免共享 `data/log.log` 互相干扰；`XMLFIX_TEST_JOBS` 可调并发）。
   - README 配置表补全 `wrap_mode` / `force_wrap_tags` / `text_at_exclude_domains`；schema 补 `no_wrap_tags`/`text_at_exclude_domains` 中文名。
+- **三轮硬审计修复**：
+  - **root 标签块内容含裸 `&` 也不再被降级**：`<ignore>内心&</ignore>` 现在留在 root（转义成 `&amp;`），不再被塞进 `<msg>` 丢失 RootTagAction 语义。
+  - **跨消息 `[xxx]` 标记合并恢复**：`noop` 字节保真捷径原本早于合并执行，导致「两端都是良构 `<msg>`」时折扇留穗式合并被跳过；现在合并先做、有变化就不走捷径。
+  - **语音拆分保留 `message_id`**：拆分后第一段复用原始 `MessageChain` 对象（框架按对象身份回写平台 message_id），历史里不再整轮丢失消息锚点。
+  - **标签身份查询带全局表兜底**：标签缓存为空（还没跑过 ON_LLM_REQUEST）时实时查 `core.tag.tag_registry`，root/msg 标签不会被误判。
+  - **请求级工具容器改用 ContextVar**：跨线程/跨上下文不串；`_schema_of` 覆盖 BaseTool、OpenAI 工具 dict、裸 schema dict 等全部形态（不会因取不到 schema 而放宽参数校验）。
 - **二轮硬审计修复**：
   - **只搭救本次请求实际提供的工具**：`translate(resp, request)` 优先用 `request.tool_set` / `request.tools` 的工具名判定；其它插件（如 sustained-chat 按唤醒状态过滤 `read_media`）把某工具从本轮请求里摘掉后，本插件不会再把它注入执行（避免执行被刻意禁用的工具）。取不到明确工具名时回退全局工具表，能力不缩水。
   - **跳过子代理 stub 事件**：市场 `subagent` 插件会把子代理结果广播到 `ON_LLM_RESPONSE`（带真实 sid + `is_subagent_stub`/`extra._subagent_stub`）。这类文本不是 IM 输出契约，现在按该插件的约定直接跳过，不再把子代理正文里的 `<`/`&`/`<file>` 转义搬动。
@@ -53,7 +59,8 @@
   - **noop 捷径加护栏**：输入本身不可解析时不走「字节保真」捷径（`str.strip()` 会吃掉 `\x0b`/`\x0c` 导致漏判）。
   - **不可弱引用的客户端也记账**：`__slots__` 无 `__weakref__` 的客户端卸载后不再残留包装。
   - `text_at_exclude_domains` 显式清空被尊重（不再偷偷回退默认表）；`KiraMessageBatchEvent` 导入加兜底（仅作类型标注）。
-- **测试**：新增 `tests/test_v170.py` 174 项；原有 9 套更新并全绿（合计 745 条断言 + 17 场景）；v3.5.4 真实 `PluginManager` 加载/重载/终止、acc 真实代理组合、多插件同进程实机矩阵（123 项）、迁移与 WebUI 保存回滚、真实 `ToolExecutor` 端到端搭救均通过；5 万条真实语料差分 **0 不可解析 / 0 异常**。
+- **测试**：新增 `tests/test_v170.py` 184 项；原有 9 套更新并全绿（合计 768 条断言 + 17 场景）；v3.5.4 真实 `PluginManager` 加载/重载/终止、acc 真实代理组合、多插件同进程实机矩阵（123 项）、迁移与 WebUI 保存回滚、真实 `ToolExecutor` 端到端搭救均通过；5 万条真实语料差分 **0 不可解析 / 0 异常**。
+- 市场 `subagent` 插件会把子代理结果广播到 `ON_LLM_RESPONSE`（带 `is_subagent_stub` 标记），本插件按其约定跳过、不改写子代理正文。
 - 已知边界：直接调用 `chat_stream` 的第三方插件/框架 `run_stream` 路径不在搭救范围（IM 主链路、acc 抢发、框架内置子代理的 `chat` 路径均覆盖；webchat 管理会话的子代理走 `chat_stream`，不搭救但不受影响）。若同时启用 `kira-ai-plugin-multi-decision`，其 `SYS_HIGH` 的 `wrap_plain_reply` 会先于本插件把无 `<msg>` 文本包成消息——本插件不与其争抢（见兼容说明）。
 
 ### 1.6.0（KiraAI v3.5.2）
@@ -334,6 +341,7 @@
 - `fix_missing_msg`：旧默认 `true` → `false`（键不存在也设为 `false`）；
 - `tool_tag_rescue`：旧默认 `false` → `true`（键不存在也设为 `true`）；
 - 只做一次，之后用户手动修改不会被覆盖；原子写、失败不覆盖；迁移后当前会话立即生效。
+- ⚠ 1.6.0 里**主动把 `tool_tag_rescue` 关掉**（或把 `fix_missing_msg` 显式设成 `true`）的用户，升级后会被迁移翻转一次；如仍想要旧值，升级后到 WebUI 再改一次即可（之后不会再被迁移）。
 **1.5.1 的 `strip_reasoning_block` 迁移**（`_migrated_strip_reasoning_default`）保持不变。
 
 （4）「只有语音时丢弃 @/回复」是保证语音消息在 QQ 侧正常显示的刻意取舍，不是 bug；如需保留 @，请在 `_split_voice_chain` 之外处理，或保持该消息同时含文字。

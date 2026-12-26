@@ -3,7 +3,7 @@
   "plugin_id": "xml_tag_fixer",
   "version": "1.7.0",
   "author": "znq19",
-  "description": "修复 AI 输出中的畸形 XML 结构，并可把写成文本的工具调用搭救成原生 tool_calls。默认不再自动补 <msg>（避免把模型内心戏/安全对齐拒绝暴露到群里），需要旧版补包能力可在设置里打开。",
+  "description": "修复 AI 输出中的畸形 XML 结构，并可把写成文本的工具调用搭救成原生 tool_calls。默认不再自动补 <msg>（避免把模型内心戏/安全对齐拒绝暴露到群里；同时启用 multi-decision 这类自行给裸文本包壳的插件时以它们为准），需要旧版补包能力可在设置里打开。",
   "repo": "https://github.com/znq19/KiraAI_xml_tag_fixer_plugin",
   "core_version": ">=2.24.3",
   "icon": "icon.png",

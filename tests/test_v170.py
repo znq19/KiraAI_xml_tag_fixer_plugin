@@ -613,6 +613,27 @@ ok5 = r5.translate(resp5, types.SimpleNamespace(tools=None, tool_set=_TS5([_T5("
 check("ToolSet 形态：缺 required 不注入", ok5 is False and not resp5.tool_calls, resp5.tool_calls)
 check("_req_tools 用完即还原", r5._req_tools is None, r5._req_tools)
 
+# ── 6c6. 三轮审计修复：root 块含裸 & 不降级 / 跨消息 [xxx] 合并 / 无命中不跳合并 ──
+p6 = plugin()
+p6._registered_msg_tags = {"text", "at", "record"}
+p6._registered_root_tags = {"ignore", "wake_extend"}
+raw6 = '<ignore>内心&</ignore>\n带 [3p] 标记[/3p] 的文字'
+out6 = p6.fix_xml(raw6)
+check("root 标签块含裸 & 仍留 root（不降级进 msg）",
+      "<ignore>内心&amp;</ignore>" in out6 and "<msg><ignore" not in out6, repr(out6))
+check("root 含裸 & 的输出可解析", parseable(out6), repr(out6))
+
+p6b = plugin({"fix_missing_msg": True})
+p6b._registered_msg_tags = {"text"}
+p6b._registered_root_tags = {"ignore"}
+out6b = p6b.fix_xml("<text>忘包文字</text>\n<ignore>内心&</ignore>")
+check("fixmsg 下 root 含裸 & 仍留 root", "<ignore>内心&amp;</ignore>" in out6b and "<msg><ignore" not in out6b, repr(out6b))
+
+# 跨消息 [xxx] 合并：两端都是良构 <msg> 时也不得被字节保真捷径跳过
+raw6c = '<msg><text>[3p]第一页</text></msg>\n<msg><text>第二页[/3p]</text></msg>'
+out6c = p6.fix_xml(raw6c)
+check("跨消息 [xxx] 在无命中时也会合并", out6c.count("<msg") == 1 and "第一页" in out6c and "第二页" in out6c, repr(out6c))
+
 # ── 6d. 硬审计修复项回归 ──
 # D1 开启补 msg / 处理散段时，多块散段里的 root 标签仍留在 root
 for cfg in ({"fix_missing_msg": True}, {"strip_reasoning_block": True}):
