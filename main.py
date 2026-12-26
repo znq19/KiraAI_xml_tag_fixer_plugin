@@ -16,6 +16,21 @@ try:                                   # 仅用于类型标注；异常路径下
 except Exception:                      # pragma: no cover
     KiraMessageBatchEvent = object
 
+# 全局标签注册表（一次性解析并缓存；解析失败缓存 None，不反复 import）
+_TAG_REGISTRY = False
+
+
+def _get_tag_registry():
+    global _TAG_REGISTRY
+    if _TAG_REGISTRY is False:
+        try:
+            from core.tag import tag_registry
+            _TAG_REGISTRY = tag_registry
+        except Exception:
+            _TAG_REGISTRY = None
+    return _TAG_REGISTRY
+
+
 # 本插件的 plugin_id（= manifest.json 的 plugin_id = 配置文件名）
 PLUGIN_ID = "xml_tag_fixer"
 
@@ -935,8 +950,9 @@ class XmlTagFixerPlugin(BasePlugin):
             return
         names = ", ".join(c["name"] for c in calls)
         self._rescue_notes.append(
-            f"<system_reminder>上一轮你把工具调用写成了消息文本（XML/DSML/Harmony 标签），"
-            f"系统已代为翻译执行：{names}。建议优先使用原生工具调用通道。"
+            f"<system_reminder>你刚才的回复把工具调用写成了文本（如 <工具名>…</工具名> 或 "
+            f"<|channel|>commentary 这类形态），系统已把它转换为原生工具调用并执行：{names}"
+            f"（参数已按工具 schema 校验，原文本已从消息中移除）。下次请直接使用原生工具调用通道。"
             f"</system_reminder>")
         # 防泄漏：若长期没有 on_llm_request 消费（直调/异常路径），只保留最近 32 条
         if len(self._rescue_notes) > 32:
@@ -1425,9 +1441,11 @@ class XmlTagFixerPlugin(BasePlugin):
         """是否已注册的 root 级标签。缓存为空（还没跑过 ON_LLM_REQUEST）时实时查全局表。"""
         if name in self._registered_root_tags:
             return True
+        reg = _get_tag_registry()
+        if reg is None:
+            return False
         try:
-            from core.tag import tag_registry
-            return tag_registry.get_root(name=name) is not None
+            return reg.get_root(name=name) is not None
         except Exception:
             return False
 
@@ -1435,9 +1453,11 @@ class XmlTagFixerPlugin(BasePlugin):
         """是否已注册的 msg 级标签（或 no_wrap 名单成员）。同样带全局表兜底。"""
         if name in self._registered_msg_tags or name in self.no_wrap_tags:
             return True
+        reg = _get_tag_registry()
+        if reg is None:
+            return False
         try:
-            from core.tag import tag_registry
-            return tag_registry.get(name=name) is not None
+            return reg.get(name=name) is not None
         except Exception:
             return False
 
@@ -1508,7 +1528,9 @@ class XmlTagFixerPlugin(BasePlugin):
         tag = self._stray_block_tag(seg)
         if tag:
             if self._is_root_tag(tag):
-                return self._passthrough_or_escape_block(seg)
+                # 与 _root_blocks_only/_wrap_stray_preserving_roots 对齐：root 块内容里的
+                # 裸 & / < 只转义，不把整块降级成文字（否则 RootTagAction 失效）。
+                return self._passthrough_or_escape_block(self._escape_specials(seg))
             if self._is_msg_tag(tag):
                 if self.fix_missing_msg:
                     return self._fix_single_msg(f"<msg>{seg}</msg>")
@@ -1992,6 +2014,9 @@ class XmlTagFixerPlugin(BasePlugin):
         """
         if not self.merge_marker_span_msgs or len(blocks) < 2:
             return blocks
+        # 快路径：整段没有任何 [ 就不可能有 [xxx] 标记（clean 多消息常见路径）
+        if not any("[" in b for b in blocks):
+            return blocks
         result = []
         i = 0
         n = len(blocks)
@@ -2402,9 +2427,15 @@ class XmlTagFixerPlugin(BasePlugin):
                 return keep_token
             n_keep = self._count_msgs(keep_token)
             n_tag = self._count_msgs(as_tag)
-            if n_keep >= 0 and n_tag > n_keep:
+            # n_keep == 0（1.7.0 默认不补 msg 时）且还原后得到更多干净消息
+            # ⇒ 这是模型把开口写成 <\msg> 的真实标签，必须还原（1.6.0 默认下会还原）。
+            # 只有 n_keep > 0 且还原把内容切到 msg 外（有实质散文字）时才算「切碎」。
+            if n_keep > 0 and n_tag > n_keep and self._has_meaningful_stray(as_tag):
                 logger.debug("反斜杠标签会切碎消息，按正文处理（保留 token）")
                 return keep_token
+            if n_keep == 0 and n_tag > 0 and not self._is_parseable(keep_token):
+                logger.debug("开口反斜杠标签还原为真标签")
+                return as_tag
         return as_tag
 
     @staticmethod
@@ -2523,12 +2554,15 @@ class XmlTagFixerPlugin(BasePlugin):
     async def on_llm_response(self, event: KiraMessageBatchEvent, resp: LLMResponse):
         if not self.enabled:
             return
-        # 子代理交付文本不是 IM 输出契约：市场 `subagent` 插件会把子代理事件
-        # 广播到 ON_LLM_RESPONSE（带真实 sid），若照样改写会把子代理正文里的
-        # `<`/`&`/`<file>` 转义搬动。该插件自带显式标记，按其约定直接跳过。
+        # 子代理文本不是 IM 输出契约，任何来源的子代理事件都跳过：
+        #  - 市场 `subagent` 插件会把子代理结果广播到 ON_LLM_RESPONSE（带 is_subagent_stub 标记）；
+        #  - 框架官方 `SubAgentEvent`（KiraMessageBatchEvent 子类，多一个 agent_session 字段）
+        #    目前不经插件钩子派发，但若将来（或第三方）派发，也不应改写子代理纯文本结论里的 < / &。
         try:
             extra = getattr(event, "extra", None) or {}
             if getattr(event, "is_subagent_stub", False) or extra.get("_subagent_stub"):
+                return
+            if type(event).__name__ == "SubAgentEvent" or hasattr(event, "agent_session"):
                 return
         except Exception:
             pass
@@ -2550,7 +2584,7 @@ class XmlTagFixerPlugin(BasePlugin):
         fixed, meta = self.fix_xml_with_meta(original)
         if fixed != original:
             resp.text_response = fixed
-            logger.debug("已修复 XML 结构（转义特殊字符、补全标签、摊平/拆分消息块）")
+            logger.debug("已修复 XML 输出（转义/补包/摊平/拆分按需执行）")
         if meta and self.stray_text_policy == "reasoning":
             try:
                 extra = "\n".join(t for t in meta if t and t.strip())
@@ -2612,6 +2646,9 @@ class XmlTagFixerPlugin(BasePlugin):
         """
         runs = []  # 按原始顺序的元素分组：语音单独一组，其余连续成组
         run = []
+        if not any(isinstance(e, Record) for e in chain.message_list):
+            # 没有语音：原样返回原链（不制造空列表，避免误用方丢消息）
+            return [chain]
         for e in chain.message_list:
             if isinstance(e, Record):
                 if run:

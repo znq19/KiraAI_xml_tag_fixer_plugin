@@ -452,6 +452,10 @@ def test_voice_split():
     orig = MessageChain([_Text("先说一句"), Record("http://example.com/x.mp3"), _Text("再说一句")])
     acts = [orig]
     _asyncio.run(_mk().fix_voice_format(None, acts))
+    # 无语音的链：_split_voice_chain 原样返回原链（不返回空表，避免误用方丢消息）
+    _plain = MessageChain([At("9")])
+    _r = XmlTagFixerPlugin._split_voice_chain(_plain)
+    check("无语音链拆分原样返回", len(_r) == 1 and _r[0] is _plain, _r)
     check("语音拆分复用原链对象（message_id 可回写）", bool(acts) and acts[0] is orig,
           f"{[id(a) for a in acts]} orig={id(orig)}")
     check("原链内容被改写为第一段",

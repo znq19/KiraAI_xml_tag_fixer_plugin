@@ -634,6 +634,38 @@ raw6c = '<msg><text>[3p]第一页</text></msg>\n<msg><text>第二页[/3p]</text>
 out6c = p6.fix_xml(raw6c)
 check("跨消息 [xxx] 在无命中时也会合并", out6c.count("<msg") == 1 and "第一页" in out6c and "第二页" in out6c, repr(out6c))
 
+# ── 6c7. 四轮审计修复：默认路径 root 含裸 & 留 root；开口反斜杠标签还原 ──
+p7 = plugin()
+p7._registered_msg_tags = {"text", "at", "record"}
+p7._registered_root_tags = {"ignore"}
+out7 = p7.fix_xml("<ignore>内心&</ignore>")
+check("默认路径 root 块含裸 & 仍留 root（转义后保留标签）", "<ignore>内心&amp;</ignore>" in out7, repr(out7))
+check("默认路径 root 含裸 & 输出可解析", parseable(out7), repr(out7))
+
+BS7 = chr(92)
+out7b = p7.fix_xml("<" + BS7 + "msg><text>hi</text></msg>")
+check("开口反斜杠 <\\msg> 在默认配置下还原", out7b.strip() == "<msg><text>hi</text></msg>", repr(out7b))
+out7c = p7.fix_xml("<msg><text>A</text></msg><" + BS7 + "msg><text>B</text></msg>")
+check("第二条消息的开口反斜杠也还原", out7c.count("<msg>") == 2, repr(out7c))
+out7d = p7.fix_xml("<msg><text>讨论 <" + BS7 + "/msg> 的写法</text></msg>")
+check("正文里讨论的反斜杠闭合仍按字面保留", BS7 + "/msg" in out7d, repr(out7d))
+
+# ── 6c8. 官方 SubAgentEvent 形状事件也跳过（不改写子代理纯文本结论）──
+class _SubEventShape:
+    sid = "qq:gm:1"
+    extra = {}
+    agent_session = object()
+
+async def _sub_skip_probe():
+    pz = plugin()
+    pz._registered_msg_tags = {"text"}
+    r = types.SimpleNamespace(text_response='<msg><text>A & B</text></msg>', tool_calls=[], reasoning_content="")
+    await pz.on_llm_response(_SubEventShape(), r)
+    return r.text_response
+
+check("SubAgentEvent 形状事件被跳过（正文原样）",
+      asyncio.run(_sub_skip_probe()) == '<msg><text>A & B</text></msg>')
+
 # ── 6d. 硬审计修复项回归 ──
 # D1 开启补 msg / 处理散段时，多块散段里的 root 标签仍留在 root
 for cfg in ({"fix_missing_msg": True}, {"strip_reasoning_block": True}):

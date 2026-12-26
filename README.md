@@ -34,7 +34,7 @@
 - **性能 / 缓存 / 稳定性**：
   - 无命中字节保真：没有任何修复动作时返回原始字符串（不再插入块间换行/重序列化，`<msg/>`、`>`、实体保持原样），不改写 assistant 历史、保护 prompt 前缀缓存。
   - 已可解析时跳过 `_handle_unclosed_tail`；`_find_matching_close` 正则缓存；去掉已成功块的重复 `_is_parseable`；孤儿残片预检；`strip_tool_debris` 无命中快路径。
-  - 实测（p50，随设备负载有 ±30% 浮动）：clean 1 条约 30–44µs、8 条约 145–230µs、40 条（含 `<at user_id>` 规范化）约 1.3–1.6ms；1.6.0 同条件约 54µs / 348µs / 2.01ms；无命中输出 100% 逐字节一致。
+  - 实测（p50；绝对数值随宿主负载可浮动 2–3 倍，**看相对提升**）：clean 1 条约 30–80µs、8 条约 145–260µs、40 条（含 `<at user_id>` 规范化）约 1.3–2.7ms；同条件 1.6.0 约为其 1.5–2 倍（54µs / 348µs / 2.01ms，低负载时测得）；无命中输出 100% 逐字节一致。
   - `strip_tool_debris` 保护未闭合代码围栏；terminate 时还原被本插件关闭的 MiMo `auto_format_fix`；`_callable_contains` / `_wrap_client` 深度加固。
 - **硬审计加固（复审后追加）**：
   - 开启「补全缺失的msg标签」或「处理 msg 外杂散内容」时，多块散段里的已注册 root 标签（`<ignore>`/`<wake_extend>`/`<poke_ignore>`）也保持留在 root 级，不再被整段包进 `<msg>` 丢失发送阶段执行语义。
@@ -59,7 +59,7 @@
   - **noop 捷径加护栏**：输入本身不可解析时不走「字节保真」捷径（`str.strip()` 会吃掉 `\x0b`/`\x0c` 导致漏判）。
   - **不可弱引用的客户端也记账**：`__slots__` 无 `__weakref__` 的客户端卸载后不再残留包装。
   - `text_at_exclude_domains` 显式清空被尊重（不再偷偷回退默认表）；`KiraMessageBatchEvent` 导入加兜底（仅作类型标注）。
-- **测试**：新增 `tests/test_v170.py` 184 项；原有 9 套更新并全绿（合计 768 条断言 + 17 场景）；v3.5.4 真实 `PluginManager` 加载/重载/终止、acc 真实代理组合、多插件同进程实机矩阵（123 项）、迁移与 WebUI 保存回滚、真实 `ToolExecutor` 端到端搭救均通过；5 万条真实语料差分 **0 不可解析 / 0 异常**。
+- **测试**：新增 `tests/test_v170.py` 190 项；原有 9 套更新并全绿（合计 775 条断言 + 17 场景）；v3.5.4 真实 `PluginManager` 加载/重载/终止、acc 真实代理组合、多插件同进程实机矩阵（123 项）、迁移与 WebUI 保存回滚、真实 `ToolExecutor` 端到端搭救均通过；5 万条真实语料差分 **0 不可解析 / 0 异常**。
 - 市场 `subagent` 插件会把子代理结果广播到 `ON_LLM_RESPONSE`（带 `is_subagent_stub` 标记），本插件按其约定跳过、不改写子代理正文。
 - 已知边界：直接调用 `chat_stream` 的第三方插件/框架 `run_stream` 路径不在搭救范围（IM 主链路、acc 抢发、框架内置子代理的 `chat` 路径均覆盖；webchat 管理会话的子代理走 `chat_stream`，不搭救但不受影响）。若同时启用 `kira-ai-plugin-multi-decision`，其 `SYS_HIGH` 的 `wrap_plain_reply` 会先于本插件把无 `<msg>` 文本包成消息——本插件不与其争抢（见兼容说明）。
 

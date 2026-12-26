@@ -9,6 +9,7 @@
 #   - 框架日志会写 <cwd>/data/log.log；每个套件用独立临时 cwd，避免并发写同一个日志文件。
 #   - 任何套件失败或被 timeout 杀掉都会让脚本以非 0 退出（不会假绿）。
 #   - 串行模式：XMLFIX_TEST_SEQUENTIAL=1 sh run_tests.sh
+#   - 并发默认 2 路（Android 沙箱进程数有限，开太多会被系统杀；本机 10 套约 20 秒）
 set -u
 cd "$(dirname "$0")" || exit 1
 ROOT=$(pwd)
@@ -43,13 +44,13 @@ run_one() {
   name=$(basename "$t" .py)
   d="$WORK/$name"
   mkdir -p "$d/data"
-  ( cd "$d" && timeout -k 5 "${XMLFIX_TEST_TIMEOUT:-300}" python3 "$ROOT/$t" ) \
+  ( cd "$d" && timeout -k 5 "${XMLFIX_TEST_TIMEOUT:-180}" python3 "$ROOT/$t" ) \
     > "$WORK/$name.log" 2>&1
   echo $? > "$WORK/$name.rc"
 }
 
-JOBS=${XMLFIX_TEST_JOBS:-4}
-case "$JOBS" in ''|*[!0-9]*) JOBS=4 ;; esac
+JOBS=${XMLFIX_TEST_JOBS:-2}
+case "$JOBS" in ''|*[!0-9]*) JOBS=2 ;; esac
 [ "$JOBS" -ge 1 ] || JOBS=1
 
 if [ "${XMLFIX_TEST_SEQUENTIAL:-0}" = "1" ]; then
