@@ -95,6 +95,8 @@ class FakePlugin:
         self._registered_msg_tags = set()
         self._registered_root_tags = set()
         self.rescue_deny = list(deny)
+        # 1.7.0：细项已并入总开关（main.py 里恒为 True），这里保持同构
+        self.tool_tag_rescue = True
         self.rescue_dsml = True
         self.rescue_xml_tooltag = True
         self.rescue_feedback = False
@@ -159,7 +161,7 @@ def test_cached_client_and_uninstall():
 
     plugin = FakePlugin()
     r = ToolRescue(plugin)
-    assert r.install() is True
+    check("install 成功", r.install() is True)
     pm = ProviderManager()
     got = pm.get_model_client("p", "m")
     check("工厂返回同一客户端（未替换缓存对象）", got is client)

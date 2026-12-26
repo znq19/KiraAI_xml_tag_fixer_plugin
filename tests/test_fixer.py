@@ -3,7 +3,7 @@
 用法： python3 tests/test_fixer.py        （在插件目录下运行）
 
 核心思想：本插件的**最高不变量**是「fix_xml 的输出必须能被框架解析」。
-框架侧（core/message_manager.py:send_xml_messages）对整段文本只有一次
+框架侧（core/workflow/src/im/output_parser.py 的 XMLOutputParser.parse）对整段文本只有一次
 ET.fromstring("<root>"+xml+"</root>") 机会，一旦失败就
 `logger.error("Error parsing message")` 并 return []，**本轮一条消息都发不出去**。
 因此本套件把"输出可解析"当作硬断言，并额外检查「不得把合法输入弄坏」。
@@ -150,13 +150,39 @@ def test_no_regression_impl():
         "<msg><text>hi</text></msg><?php ?>",
         "<msg><text>hi</text><msg/></msg>",
     ]
+    def _visible(xml):
+        try:
+            return "".join(ET.fromstring("<root>" + xml + "</root>").itertext())
+        except Exception:
+            return ""
+
+    def _parts(xml):
+        """按元素拆开的可见文字（避免跨消息拼成一个 token 造成误判）。"""
+        try:
+            return [t for t in ET.fromstring("<root>" + xml + "</root>").itertext() if t and t.strip()]
+        except Exception:
+            return []
+
+    skipped = 0
     for i, inp in enumerate(cases):
         if not parseable(inp):
+            skipped += 1
             continue  # 只测「输入本来就合法」的那些
         p = _mk()
         out = p.fix_xml(inp)
         check(f"不弄坏 #{i}: {inp[:46]!r}", parseable(out),
               f"合法输入被改成不可解析: {out!r}")
+        # 合法输入的可见内容不得丢失（允许新增，比如被提升的嵌套文字）
+        # 内容不丢：逐个元素、逐个词片段比对（消息间会补换行、非法标记会被转义成字面文本）
+        v_out = _visible(out)
+        lost = []
+        for part in _parts(inp):
+            for w in re.findall(r"[0-9A-Za-z\u4e00-\u9fff]+", part):
+                if w not in v_out:
+                    lost.append(w)
+        check(f"不弄坏-内容保留 #{i}: {inp[:40]!r}", not lost,
+              f"丢失片段 {lost} / in={_visible(inp)!r} out={v_out!r} xml={out!r}")
+    print(f"  （合法输入用例：{len(cases) - skipped} 条参与断言，{skipped} 条因输入本身非法跳过）")
 
 
 # ============================================================
@@ -179,8 +205,8 @@ def test_backslash_tags():
             root = ET.fromstring("<root>" + out + "</root>")
             text = "".join(t for t in root.itertext())
             check(f"<\\/msg> 正文保留: {inp!r}", "热搜榜" in text, f"文本={text!r}")
-        except Exception:
-            pass
+        except Exception as e:      # 解析失败不得被静默吞掉（会变成假绿）
+            check(f"<\\/msg> 正文保留: {inp!r}", False, f"解析异常: {e!r} / {out!r}")
 
     # 反斜杠不得误伤普通文本
     safe = [
@@ -284,8 +310,8 @@ def test_no_content_loss():
     out = _mk().fix_xml('[3p]<msg><text>A</text></msg><msg><text>B[/3p]</text></msg>')
     t = user_text(out)
     check("标记对合并保留 A/B", "A" in t and "B" in t, f"{t!r}")
-    check("标记对合并保留属性", "topic=" in _mk().fix_xml(
-        '[3p]<msg topic="t"><text>A</text></msg><msg><text>B[/3p]</text></msg>') or True)
+    out_attr = _mk().fix_xml('[3p]<msg topic="t"><text>A</text></msg><msg><text>B[/3p]</text></msg>')
+    check("标记对合并保留属性", 'topic="t"' in out_attr and out_attr.count("<msg") == 1, f"{out_attr!r}")
 
     # 代码围栏内容逐字保留
     out = _mk().fix_xml("<msg><text>```\n<foo>bar</foo>\n```\n</text></msg>")
@@ -408,8 +434,8 @@ def test_voice_split():
 
     try:
         from core.chat.message_elements import At, Record, Reply  # noqa: E402
-    except Exception:
-        print("  (跳过：本地无框架模块)")
+    except Exception as e:          # 不得静默跳过（缺框架时应明确失败，防止假绿）
+        check("语音拆分测试环境可用（core.chat.message_elements 可导入）", False, repr(e))
         return
 
     ch = MessageChain([At("1"), Record("http://example.com/x.mp3"), At("2")])
@@ -417,6 +443,27 @@ def test_voice_split():
          for c in XmlTagFixerPlugin._split_voice_chain(ch)]
     check("语音单独成链", sum(1 for g in r if g == ["Record"]) == 1, f"{r}")
     check("拆分不产生空链", all(g for g in r), f"{r}")
+
+    # 语音拆分后第一段必须复用原始 MessageChain 对象：
+    # 框架 output_parser._nodes 按对象身份给链回写 message_id，
+    # 全新建对象会让语音消息在历史里丢掉平台 message_id。
+    import asyncio as _asyncio
+    from core.chat.message_elements import Text as _Text
+    orig = MessageChain([_Text("先说一句"), Record("http://example.com/x.mp3"), _Text("再说一句")])
+    acts = [orig]
+    _asyncio.run(_mk().fix_voice_format(None, acts))
+    # 无语音的链：_split_voice_chain 原样返回原链（不返回空表，避免误用方丢消息）
+    _plain = MessageChain([At("9")])
+    _r = XmlTagFixerPlugin._split_voice_chain(_plain)
+    check("无语音链拆分原样返回", len(_r) == 1 and _r[0] is _plain, _r)
+    check("语音拆分复用原链对象（message_id 可回写）", bool(acts) and acts[0] is orig,
+          f"{[id(a) for a in acts]} orig={id(orig)}")
+    check("原链内容被改写为第一段",
+          [type(e).__name__ for e in orig.message_list] == ["Text"], orig.message_list)
+    check("其余段为新建链且语音仍独立",
+          any([type(e).__name__ for e in c.message_list] == ["Record"]
+              for c in acts if c is not orig),
+          [[type(e).__name__ for e in c.message_list] for c in acts])
 
 
 # ============================================================
@@ -438,24 +485,30 @@ def test_switches():
         "<msg><text>hi<" + chr(92) + "/msg></text></msg>")
     check("关闭反斜杠修复时不动", chr(92) + "/msg" in out, f"{out!r}")
 
-    # ---- 「处理 msg 外杂散内容」开关两侧（README 已知行为 #3）----
-    # 开启（默认）：msg 之外的散段包成消息发出
-    # 关闭（旧行为）：除末尾残段外丢弃 —— 开场白/中间话会消失
+    # ---- 「处理 msg 外杂散内容」开关两侧（1.7.0 新语义）----
+    # 开启：msg 之外的散段包成消息发出
+    # 关闭：不自动包消息；裸文本按 stray_text_policy 处理（默认 keep 原样保留）
     on = _mk({"strip_reasoning_block": True})
     off = _mk({"strip_reasoning_block": False})
+    old_off = _mk({"strip_reasoning_block": False, "fix_missing_msg": True})
 
     out = on.fix_xml("开场白<msg><text>hi</text></msg>")
     check("开启：开场白保留", "开场白" in out, f"{out!r}")
     out = off.fix_xml("开场白<msg><text>hi</text></msg>")
-    check("关闭：开场白被丢（旧行为）", "开场白" not in out, f"{out!r}")
+    check("关闭：开场白原样保留（不自动包消息）", "开场白" in out and "<msg>开场白" not in out,
+          f"{out!r}")
+    out = old_off.fix_xml("开场白<msg><text>hi</text></msg>")
+    check("关闭杂散+开启补msg：开场白被丢（1.6.0 旧行为）", "开场白" not in out, f"{out!r}")
 
     mid = "<msg><text>A</text></msg>中间话<msg><text>B</text></msg>"
     check("开启：msg 之间的话保留", "中间话" in on.fix_xml(mid), f"{on.fix_xml(mid)!r}")
-    check("关闭：msg 之间的话被丢", "中间话" not in off.fix_xml(mid), f"{off.fix_xml(mid)!r}")
+    check("关闭：msg 之间的话原样保留", "中间话" in off.fix_xml(mid), f"{off.fix_xml(mid)!r}")
+    check("关闭杂散+开启补msg：msg 之间的话被丢（1.6.0 旧行为）",
+          "中间话" not in old_off.fix_xml(mid), f"{old_off.fix_xml(mid)!r}")
 
     tail = "<msg><text>A</text></msg>尾巴"
     check("开启：末尾残段保留", "尾巴" in on.fix_xml(tail))
-    check("关闭：末尾残段仍会救回（旧行为如此）", "尾巴" in off.fix_xml(tail),
+    check("关闭：末尾残段原样保留（不自动包消息）", "尾巴" in off.fix_xml(tail),
           f"{off.fix_xml(tail)!r}")
 
     # 两侧都必须可解析（不能因为关开关就弄出坏结果）

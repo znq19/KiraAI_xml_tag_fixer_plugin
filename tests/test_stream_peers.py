@@ -269,6 +269,74 @@ p.enabled = False
 seg2 = "<msg><text>&lt;/use&gt;</text></msg>"
 check("acc 热停用后回原 emit", asyncio.run(engine.emit(seg2)) is True and acc.sent[-1] == seg2, acc.sent)
 
+
+# ============================================================
+# 11b) 就地复活：旧实例包装层不改函数对象、不叠新层
+# ============================================================
+class _Base12:
+    def __call__(self, request=None):
+        return FakeEngine(None)
+
+acc12b = FakeAcc()
+ctx12b = Ctx(acc12b)
+p_old12 = main_mod.XmlTagFixerPlugin(ctx12b, {"enabled": True})
+base12 = lambda request=None: "ENGINE"   # noqa: E731
+f_old12 = p_old12._build_acc_engine_factory(base12, acc12b)
+p_old12._terminated = True               # 模拟 terminate（旧实例已死）
+p_new12 = main_mod.XmlTagFixerPlugin(ctx12b, {"enabled": True})
+same12 = p_new12._revive_dead_acc_layers(f_old12, p_new12, acc12b)
+check("就地复活：返回同一个函数对象（不叠新层）", same12 is f_old12, (same12, f_old12))
+check("就地复活：owner 改为活跃实例", getattr(f_old12, "_xtf_acc_owner", None) is p_new12,
+      getattr(f_old12, "_xtf_acc_owner", None))
+_names12 = list(getattr(f_old12, "__code__", None).co_freevars) if getattr(f_old12, "__code__", None) else []
+_cells12 = dict(zip(_names12, f_old12.__closure__ or ()))
+check("就地复活：闭包里的 self 指向新实例",
+      "self" in _cells12 and _cells12["self"].cell_contents is p_new12,
+      [nm for nm in _names12])
+check("就地复活：新实例不再被当作已终止", getattr(p_new12, "_terminated", False) is False)
+
+# ============================================================
+# 12) 热重载后：acc 缓存代理上的失效旧层必须被新实例接管
+# ============================================================
+acc12 = FakeAcc()
+ctx12 = Ctx(acc12)
+p_old = main_mod.XmlTagFixerPlugin(ctx12, {"enabled": True})
+p_old._try_attach_acc()
+proxy12 = types.SimpleNamespace(_engine_factory=acc12._make_engine)
+acc12._proxy_cache = {("p", "m"): proxy12}
+asyncio.run(p_old.terminate())          # 模拟模块重载：旧实例终止、模块全局引用清空
+check("旧实例已标记终止", getattr(p_old, "_terminated", False))
+p_new = main_mod.XmlTagFixerPlugin(ctx12, {"enabled": True})
+p_new._try_attach_acc()
+owner12 = getattr(proxy12._engine_factory, "_xtf_acc_owner", None)
+check("热重载后缓存代理被新实例重新接管", owner12 is p_new, owner12)
+eng12 = proxy12._engine_factory(None)
+check("热重载后新引擎仍被注入协同", getattr(eng12, "_xtf_acc_instrumented", False), eng12.__dict__)
+depth12, cur12 = 0, proxy12._engine_factory
+while getattr(cur12, "_xtf_acc_owner", None) is not None:
+    depth12 += 1
+    cur12 = getattr(cur12, "_xtf_acc_original", None)
+check("失效旧层被剥离（不叠加残留）", depth12 == 1, depth12)
+check("acc 实例工厂也只保留一层", getattr(acc12._make_engine, "_xtf_acc_owner", None) is p_new
+      and getattr(getattr(acc12._make_engine, "_xtf_acc_original", None), "_xtf_acc_owner", None) is None)
+
+# ============================================================
+# 13) terminate（停用/卸载）：本实例装的缓存代理工厂一并还原
+# ============================================================
+acc13 = FakeAcc()
+ctx13 = Ctx(acc13)
+p13 = main_mod.XmlTagFixerPlugin(ctx13, {"enabled": True})
+p13._try_attach_acc()
+proxy13 = types.SimpleNamespace(_engine_factory=acc13._make_engine)
+acc13._proxy_cache = {("p", "m"): proxy13}
+p13._patch_cached_acc_proxies(acc13)
+check("13 补挂后代理工厂属本实例", getattr(proxy13._engine_factory, "_xtf_acc_owner", None) is p13,
+      getattr(proxy13._engine_factory, "_xtf_acc_owner", None))
+asyncio.run(p13.terminate())
+check("13 terminate 后代理工厂已还原（不被旧实例闭包持有）",
+      getattr(proxy13._engine_factory, "_xtf_acc_owner", None) is None,
+      getattr(proxy13._engine_factory, "_xtf_acc_owner", None))
+
 print("=" * 76)
 print(f"断言：通过 {len(PASS)}，失败 {len(FAIL)}")
 for name in FAIL:
