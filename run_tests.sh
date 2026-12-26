@@ -31,6 +31,7 @@ tests/test_stream_peers.py
 tests/test_tool_rescue.py
 tests/test_unregistered_tags.py
 tests/test_v170.py
+tests/test_property.py
 tests/test_v352_rescue_lifecycle.py
 tests/verify_design_intent.py
 tests/verify_no_slow_path.py
